@@ -1913,9 +1913,18 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        if blocks.is_empty() { return; }
+        for word in blocks.start / 64..blocks.end.div_ceil(64) {
+            let piece = self.0.entry(word / Blocks::WORDS).or_insert_with(|| Box::new([0; Blocks::WORDS]));
+            piece[word % Blocks::WORDS] |= in_word(word * 64, blocks.start, blocks.end);
         }
+    }
+
+    fn contains_all(&self, first: usize, last: usize) -> bool {
+        first >= last || (first / 64..last.div_ceil(64)).all(|word| {
+            let mask = in_word(word * 64, first, last);
+            self.word(word) & mask == mask
+        })
     }
 
     /// Those of `range`, in order.
@@ -2390,7 +2399,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// entry; the lock (taken anew) is handed back with the blocks written. Its callers hold the range
 /// ([`Asking`]).
 fn guard_locked(
-    g: std::sync::MutexGuard<'static, Guards>,
+    mut g: std::sync::MutexGuard<'static, Guards>,
     first: usize,
     last: usize,
 ) -> (std::sync::MutexGuard<'static, Guards>, Vec<usize>) {
@@ -2399,33 +2408,36 @@ fn guard_locked(
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        if g.clean.contains_all(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return (g, Vec::new());
         }
-        let unsure = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
-        drop(g);
-        unsure
+        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
     };
     let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
-    for block in unsure {
-        // One question for the blocks of a region.
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
+    if !unsure.is_empty() {
+        // Release only when there is an OS query to perform. Known
+        // ranges otherwise dropped and reacquired the same global lock.
+        drop(g);
+        let mut uncommitted_until = first;
+        for block in unsure {
+            // One question for the blocks of a region.
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if block >= uncommitted_until {
+                // The hole may have been given up, and its address be the
+                // title's heap's, or code's, now: not ours to guard.
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
         }
-        if block >= uncommitted_until {
-            // The hole may have been given up, and its address be the
-            // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
-        }
+        g = guards_timed();
     }
     let rest = rest();
-    let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
@@ -5003,6 +5015,27 @@ mod tests {
         }
         landed.note(usize::MAX / 4096, 1);
         assert!(!landed.since(usize::MAX / 4096, 0, 1));
+    }
+
+    /// The set of blocks against another of the same.
+    #[test]
+    fn bulk_blocks_preserve_word_and_piece_boundaries() {
+        let mut blocks = Blocks::new();
+        let mut reference = BTreeSet::new();
+        for (first, last) in [(5, 5), (1, 63), (63, 129),
+            (Blocks::IN_PIECE - 17, Blocks::IN_PIECE + 83),
+            (3 * Blocks::IN_PIECE, 3 * Blocks::IN_PIECE + 129)] {
+            blocks.insert_all(first..last);
+            reference.extend(first..last);
+            for a in first.saturating_sub(2)..=last + 1 {
+                for n in [0, 1, 2, 63, 64, 65, 130] {
+                    assert_eq!(blocks.contains_all(a, a + n), (a..a + n).all(|p| reference.contains(&p)));
+                }
+            }
+        }
+        assert!(blocks.range(..).eq(reference.iter().copied()));
+        blocks.remove(64);
+        assert!(!blocks.contains_all(1, 129));
     }
 
     /// The set of blocks against another of the same.

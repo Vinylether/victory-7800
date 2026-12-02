@@ -39,6 +39,54 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_copy_vector",
+    ".globl victory_safe_copy_vector_at",
+    ".globl victory_safe_copy_vector_after",
+    ".globl victory_safe_copy_vector_failed",
+    // Only volatile registers; no access outside the requested range.
+    // Wider loads also avoid byte-sized reads from uncached host mappings.
+    "victory_safe_copy_vector:",
+    "victory_safe_copy_vector_at:",
+    "cmp r8, 32",
+    "jb 3f",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 2b",
+    "3:",
+    "cmp r8, 8",
+    "jb 5f",
+    "4:",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "cmp r8, 8",
+    "jae 4b",
+    "5:",
+    "test r8, r8",
+    "jz 7f",
+    "6:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 6b",
+    "7:",
+    "victory_safe_copy_vector_after:",
+    "mov eax, 1",
+    "vzeroupper",
+    "ret",
+    "victory_safe_copy_vector_failed:",
+    "xor eax, eax",
+    "vzeroupper",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -178,6 +226,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_copy_vector(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_copy_vector_at();
+    fn victory_safe_copy_vector_after();
+    fn victory_safe_copy_vector_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -396,6 +448,13 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    static VECTOR: OnceLock<bool> = OnceLock::new();
+    if *VECTOR.get_or_init(|| std::env::var_os("VICTORY_SAFE_COPY_VECTOR").is_some_and(|v| v == "1")
+        && std::is_x86_feature_detected!("avx2")) && dst.addr().abs_diff(src.addr()) >= len {
+        // Overlap retains the original forward-byte-copy behavior.
+        // SAFETY: the same guarded failure path and range as the original.
+        return unsafe { victory_safe_copy_vector(dst, src, len) != 0 };
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
@@ -404,6 +463,10 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+    let (from, to) = (victory_safe_copy_vector_at as *const () as usize, victory_safe_copy_vector_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_copy_vector_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
@@ -467,6 +530,36 @@ mod tests {
                     assert_eq!(to[da..da + len], from[sa..sa + len]);
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_keeps_forward_overlap_behavior_and_stops_at_the_range_end() {
+        assert!(on());
+        let (a, b) = (Pages::new(8192), Pages::new(8192));
+        for offset in [1usize, 7, 31, 32, 63] {
+            for backwards in [false, true] {
+                a.fill(); b.fill();
+                let (source, dest) = if backwards { (offset, 0) } else { (0, offset) };
+                // SAFETY: both copies stay inside separate allocations;
+                // the original assembly defines forward-byte overlap.
+                unsafe {
+                    assert_ne!(victory_safe_copy(a.0.add(dest), a.0.add(source), 300), 0);
+                    assert!(copy(b.0.add(dest), b.0.add(source), 300));
+                    assert_eq!(std::slice::from_raw_parts(a.0, 8192), std::slice::from_raw_parts(b.0, 8192));
+                }
+            }
+        }
+        let mut old = 0;
+        // SAFETY: second pages are made inaccessible; all requested bytes
+        // below remain on the first pages, at every vector-tail alignment.
+        unsafe {
+            VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            for len in 0..=96 {
+                assert!(copy(b.0, a.0.add(4096 - len), len));
+                assert!(copy(b.0.add(4096 - len), a.0, len));
             }
         }
     }

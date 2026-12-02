@@ -24,6 +24,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+mod test_pad;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1398,6 +1399,11 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if slot == 0 {
+                if let Some(pad) = test_pad::read(focused()) {
+                    return Some(pad);
+                }
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return self.hid_pad(slot);
             }

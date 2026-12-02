@@ -1,11 +1,14 @@
-//! A 2560x1440 SDR display for the supported Series X retail image (the
+//! A 1920x1080 or 2560x1440 SDR output for the supported Series X retail image (the
 //! supported build): the title presents at 3840x2160 on Series X, its scene drawn at
 //! 2560x1440 and scaled up by its own temporal pass. With 1440p asked for
 //! (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a 1920x1080
-//! scene scaled to 1440p), the image's SDR display mode, the scanout
-//! reservation, the temporal scene scale and the Settings viewport load are
-//! patched before it is mapped: the title then makes a 1440p output, and no
-//! 4K pass runs.
+//! scene scaled to 1440p), the output settings, UI pool and temporal scene
+//! scale are patched before mapping. The UI retains its authored 4K layout
+//! and scales onto the selected targets. `VICTORY_NATIVE_SIZE=1920x1080`
+//! selects 1080p output without lowering the Series X scene quality preset.
+//!
+//! UI pool and legacy-layout correction adapted from the tested PR3774 port
+//! in AMD-FSR3-1080; the Series X scene quality remains unchanged.
 //!
 //! Ported from DexNom's fork (DexNom/VIctory, `apps/victory/src/native_1440p.rs`,
 //! GPL-3.0-or-later), its native 1440p part only. Every field is checked
@@ -24,61 +27,123 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 }
 
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-pub(super) const WIDTH: u32 = 2560;
-pub(super) const HEIGHT: u32 = 1440;
+const DEFAULT: (u32, u32) = (2560, 1440);
+/// Explicit 1080p output keeps Series X scene settings while using its
+/// smaller, correctly sized UI targets. Other values retain the original 1440p.
+pub(super) fn size() -> (u32, u32) {
+    match std::env::var("VICTORY_NATIVE_SIZE").as_deref() {
+        Ok("1920x1080") => (1920, 1080),
+        _ => DEFAULT,
+    }
+}
+pub(super) fn width() -> u32 { size().0 }
+pub(super) fn height() -> u32 { size().1 }
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
-const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
-const STOCK_SCANOUT_RESERVATION: &str = "092b2fd9854a87744a1283c450072b33fcee8713120f25e33a760e6e3c0a262c";
+const LEGACY_UI_WIDTH: u32 = 3840;
+const LEGACY_UI_HEIGHT: u32 = 2160;
+/// The UI memory pool's size in the UI setup at `0x247AD10`: `mov ecx,
+/// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
+/// `cmovne` on the title's Series S check).
+const UI_POOL: u32 = 0x0247_ad4a;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
-const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
-const STOCK_UI_VIEWPORT_LOAD: &str = "977fec47bc1ce1900aa670cbd98438e24f179b3aa5fb248d5f553a1801e26fd1";
+/// The settings collection's copy (`0x1D70750`), which every settings store
+/// goes through (the init's apply, the runtime updates, the backups): its
+/// last store of the video block and the `vzeroupper` after it (11 bytes).
+/// The video settings start at collection `+0x450`, so the legacy UI flag is
+/// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
+/// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
+/// (`+0x204/+0x208`).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
+/// the mapped code.
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
 
-/// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
-    ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "1440p output is only known for the retail build {RETAIL_BUILD}"
-    );
+/// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
+/// then the three settings as Series S has them, with the selected output, and
+/// the jump back after the patched site.
+fn settings_cave_bytes(output: (u32, u32)) -> Result<Vec<u8>> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+    cave.extend_from_slice(&pair(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
+    cave.extend_from_slice(&pair(output.0, output.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    Ok(cave)
+}
 
-    let mode = field::<16>(image, SDR_MODE)?;
-    ensure!(same(&mode[..], STOCK_SDR_MODE), "unexpected Series X SDR mode");
-    mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
-    mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
+/// `jmp cave` and NOPs over the copy's last store.
+fn settings_copy_bytes() -> Result<[u8; SETTINGS_COPY_LEN]> {
+    let mut site = [0x90; SETTINGS_COPY_LEN];
+    site[0] = 0xe9;
+    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
+    Ok(site)
+}
 
-    // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
-    // rounded to 2 MiB, matching the title's allocation check.
+/// Bytes of one 64 KiB-aligned, 64 KiB-tiled RGBA8 UI surface.
+fn ui_surface_bytes(width: u32, height: u32) -> Result<u64> {
     let texture = Texture::new(&TextureDesc {
         dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
+        width,
+        height,
         depth_or_array: 1,
         mips: 1,
         format: 28,
         samples: 1,
         swizzle: Swizzle::SW_64KB_D_X,
     })
-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
-    let pool_size =
-        u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
-    let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
-    ensure!(same(&reservation[..], STOCK_SCANOUT_RESERVATION), "unexpected Series X scanout reservation");
-    reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+    .map_err(|error| anyhow::anyhow!("UI surface layout ({width}x{height}): {error:?}"))?;
+    Ok(texture.size.next_multiple_of(64 * 1024))
+}
 
-    let scale = field::<4>(image, TEMPORAL_SCALE)?;
-    ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
-    let (render_width, render_height) = if render_1080p { (1920, 1080) } else { (WIDTH, HEIGHT) };
-    *scale = (render_width as f32 / WIDTH as f32).to_le_bytes();
+/// The two legacy surfaces and two UI targets share a pool. The title
+/// asserts if more than 0x1FFFFF bytes are left over (`0x247AF25`).
+fn ui_pool_bytes(output: (u32, u32)) -> Result<u32> {
+    // The explicit 1920x1080 output uses the Series S target pair. Keep the
+    // 2560x1440 allocation for the other profiles, including wide outputs.
+    let (width, height) = if output == (1920, 1080) { output } else { DEFAULT };
+    let legacy = ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)?;
+    let target = ui_surface_bytes(width, height)?;
+    Ok(u32::try_from((2 * (legacy + target)).next_multiple_of(2 << 20))?)
+}
 
-    // Settings lays out its preview panels with a viewport setter of its
-    // own that loads the legacy UI size (3840x2160) even when a 1440p UI
-    // surface was made: it reads the selected SDR mode instead.
-    let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
-    ensure!(same(&viewport[..], STOCK_UI_VIEWPORT_LOAD), "unexpected Settings viewport size load");
-    let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
-    viewport[4..].copy_from_slice(&displacement.to_le_bytes());
-    Ok((render_width, render_height))
+/// Configure the title's output without reducing its Series X quality preset.
+pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+    prepare_at(image, render_1080p, size())
+}
+
+fn prepare_at(image: &mut PreparedImage, render_1080p: bool, output: (u32, u32)) -> Result<(u32, u32)> {
+    ensure!(image.original_hash.to_hex().as_str() == RETAIL_BUILD, "output profile requires the supported retail build");
+    ensure!(matches!(output, (1920, 1080) | (2560, 1440)), "unsupported output profile");
+    // Validate every site before writing any of them. UI geometry keeps its
+    // authored 4K size; only the final UI targets and scene output are resized.
+    ensure!(same(&field::<16>(image, SDR_MODE)?[..], STOCK_SDR_MODE), "unexpected SDR mode");
+    ensure!(*field::<5>(image, UI_POOL)? == [0xb9, 0, 0, 0, 4], "unexpected UI pool size");
+    ensure!(same(&field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
+    ensure!(field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?.iter().all(|b| *b == 0xcc), "settings cave is not free");
+    ensure!(*field::<4>(image, TEMPORAL_SCALE)? == (2.0f32 / 3.0).to_le_bytes(), "unexpected scene scale");
+    let pool_size = ui_pool_bytes(output)?;
+    let code = settings_cave_bytes(output)?;
+    let site = settings_copy_bytes()?;
+    let scene = if render_1080p { (1920, 1080) } else { output };
+    field::<5>(image, UI_POOL)?[1..].copy_from_slice(&pool_size.to_le_bytes());
+    field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?[..code.len()].copy_from_slice(&code);
+    *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = site;
+    *field::<4>(image, TEMPORAL_SCALE)? = (scene.0 as f32 / output.0 as f32).to_le_bytes();
+    Ok(scene)
 }
 
 /// The title's renderer selection: renderer 6 (the title's own temporal
@@ -160,24 +225,23 @@ mod tests {
     /// (not part of the repository): the four fields hold what a 1440p
     /// output needs, for both scene sizes; without it, nothing is checked.
     #[test]
-    fn patches_the_retail_image_for_1440p() {
-        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
-            return;
-        };
+    fn sizes_and_patches_both_output_profiles() {
+        assert_eq!(ui_pool_bytes((1920, 1080)).unwrap(), 82 << 20);
+        assert_eq!(ui_pool_bytes((2560, 1440)).unwrap(), 94 << 20);
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else { return };
         let bytes = std::fs::read(path).unwrap();
-        for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
-            let mut image = victory_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
-            let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
-            assert_eq!(mode[..4], WIDTH.to_le_bytes());
-            assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
-            let scale = f32::from_le_bytes(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap());
-            assert_eq!((WIDTH as f32 * scale) as u32, scene.0);
-            let load = *field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap();
-            let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
-            assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
-            // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p).is_err());
+        for output in [(1920, 1080), (2560, 1440)] {
+            for render_1080p in [false, true] {
+                let mut image = victory_loader::prepare(&bytes).unwrap();
+                let scene = if render_1080p { (1920, 1080) } else { output };
+                assert_eq!(prepare_at(&mut image, render_1080p, output).unwrap(), scene);
+                assert!(same(&field::<16>(&mut image, SDR_MODE).unwrap()[..], STOCK_SDR_MODE));
+                let pool = field::<5>(&mut image, UI_POOL).unwrap();
+                assert_eq!(u32::from_le_bytes(pool[1..].try_into().unwrap()), ui_pool_bytes(output).unwrap());
+                let code = settings_cave_bytes(output).unwrap();
+                assert_eq!(&field::<SETTINGS_CAVE_LEN>(&mut image, SETTINGS_CAVE).unwrap()[..code.len()], code);
+                assert!(prepare_at(&mut image, render_1080p, output).is_err());
+            }
         }
     }
 

@@ -34,6 +34,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scheduled stack dumps and the like).
 diagnostics = []
+# Stack sampling without per-operation GPU diagnostics.
+stack-profile = []
 
 [lints]
 workspace = true

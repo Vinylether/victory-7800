@@ -64,9 +64,15 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
     let Ok(list) = std::env::var("VICTORY_PROFILE") else {
         return;
     };
-    let start = Instant::now();
+    let trigger = std::env::var_os("VICTORY_PROFILE_TRIGGER");
     let all: Vec<_> = list.split(';').filter_map(asked).collect();
     std::thread::spawn(move || {
+        if let Some(path) = trigger {
+            while !std::path::Path::new(&path).exists() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        let start = Instant::now();
         for one in all {
             profile(one, start, phase);
         }

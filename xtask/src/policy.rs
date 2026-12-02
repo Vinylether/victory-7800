@@ -15,7 +15,9 @@ const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs",
+    // C++ is used by the authored DXGI desktop frame observer. All content,
+    // size and binary-signature checks still apply to it.
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs", "cpp",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

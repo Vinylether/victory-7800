@@ -120,17 +120,34 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // Feature discovery reads the console profile too. Set it before
+    // constructing Asked, otherwise Series S frame generation is rejected
+    // using the initial Series X default.
+    victory_hle::console::set(match console {
+        Console::SeriesX => victory_hle::console::Console::SeriesX,
+        Console::SeriesS => victory_hle::console::Console::SeriesS,
+    });
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
     // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
+    // Opt-in PC FidelityFX avoids the shipping console upscaler's fixed
+    // 720p shader tables when using a native 1080p scene. Preflight the
+    // signed SDK on the selected adapter before changing the title path.
+    let pc_fsr = execute && !available.dlss
+        && std::env::var("VICTORY_PC_FSR").as_deref() == Ok("1")
+        && victory_hle::modules::fidelityfx::init_pc(&asked.fidelityfx_dir);
+    if pc_fsr && asked.fsr_framegen {
+        victory_hle::streamline::enable_host_framegen(&asked.fidelityfx_dir);
+    }
+
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    let upscaler = (available.dlss || available.framegen || pc_fsr || fsr_path).then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }
@@ -168,26 +185,26 @@ pub fn run(
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::width(), native_1440p::height()));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([native_1440p::width(), native_1440p::height()]);
                 println!(
                     "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
+                    native_1440p::width(),
+                    native_1440p::height(),
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/output-{}x{}-upscaler-{}-legacy-ui", native_1440p::width(), native_1440p::height(), mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::width(), native_1440p::height());
+                cfg.cache_subdir(&format!("images/output-{}x{}-scene-{w}x{h}-legacy-ui", native_1440p::width(), native_1440p::height()))?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -246,10 +263,6 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(match console {
-        Console::SeriesX => victory_hle::console::Console::SeriesX,
-        Console::SeriesS => victory_hle::console::Console::SeriesS,
-    });
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -351,6 +364,8 @@ pub fn run(
     settings_dump(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    #[cfg(all(feature = "stack-profile", not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -984,7 +984,7 @@ pub(crate) static HEAP_TEXTURE_NANOS: [AtomicU64; 7] = [const { AtomicU64::new(0
 
 /// `f`'s result, its time added to [`HEAP_TEXTURE_NANOS`]' place `slot`.
 fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
-    let started = std::time::Instant::now();
+    let started = crate::metrics::Stamp::now();
     let out = f();
     HEAP_TEXTURE_NANOS[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     out
@@ -1008,7 +1008,7 @@ pub(crate) static HEAP_TEXTURE_REST: [AtomicU64; 8] = [const { AtomicU64::new(0)
 
 /// `f`'s result, its time added to [`HEAP_TEXTURE_REST`]' place `slot`.
 fn rest<T>(slot: usize, f: impl FnOnce() -> T) -> T {
-    let started = std::time::Instant::now();
+    let started = crate::metrics::Stamp::now();
     let out = f();
     HEAP_TEXTURE_REST[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     out
@@ -1116,7 +1116,7 @@ pub(crate) static HEAP_TEXTURE_SHOWN: [AtomicU64; 6] = [const { AtomicU64::new(0
 /// `f`'s result, its time added to [`HEAP_TEXTURE_REST`]' place 4 and to
 /// [`HEAP_TEXTURE_SHOWN`]' place `which`.
 fn shown<T>(which: usize, f: impl FnOnce() -> T) -> T {
-    let started = std::time::Instant::now();
+    let started = crate::metrics::Stamp::now();
     let out = f();
     let ns = started.elapsed().as_nanos() as u64;
     HEAP_TEXTURE_REST[4].fetch_add(ns, Ordering::Relaxed);
@@ -1144,7 +1144,7 @@ pub(crate) static HEAP_TEXTURE_BEFORE: [AtomicU64; 3] = [const { AtomicU64::new(
 
 /// `f`'s result, its time added to [`HEAP_TEXTURE_BEFORE`]' place `slot`.
 fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
-    let started = std::time::Instant::now();
+    let started = crate::metrics::Stamp::now();
     let out = f();
     HEAP_TEXTURE_BEFORE[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     out

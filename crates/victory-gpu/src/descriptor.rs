@@ -30,7 +30,8 @@ pub(crate) static LOCK_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::
 
 /// A wait for lock `which` (0: the texture queue's, 1: the views table's)
 /// that began at `started` is over: counted in [`LOCK_WAITS`].
-pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
+pub(crate) fn waited(which: usize, started: crate::metrics::Stamp) -> u64 {
+    if !crate::metrics::enabled() { return 0; }
     let other = usize::from(!IN_TEXTURE_PASS.get());
     let ns = started.elapsed().as_nanos() as u64;
     LOCK_WAITS[2 * which + other].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -535,7 +536,7 @@ impl Drop for SyncedHeaps {
         let Some(mine) = self.0 else {
             return;
         };
-        let began = std::time::Instant::now();
+        let began = crate::metrics::Stamp::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
@@ -560,11 +561,11 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = crate::metrics::Stamp::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
-    let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
+    let since = |at: crate::metrics::Stamp| at.elapsed().as_nanos() as u64;
     let mut kinds = [0u64; 5];
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
@@ -602,7 +603,7 @@ pub(crate) fn sync_heaps() {
         kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
-        let began = std::time::Instant::now();
+        let began = crate::metrics::Stamp::now();
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
@@ -616,7 +617,7 @@ pub(crate) fn sync_heaps() {
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
-        let began = std::time::Instant::now();
+        let began = crate::metrics::Stamp::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
@@ -739,7 +740,7 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
-        let began = std::time::Instant::now();
+        let began = crate::metrics::Stamp::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
                 host.mirror(index, start + u64::from(index) * step, false);
@@ -1329,6 +1330,35 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
+/// Shapes are append-only and never reused, unlike resource view entries.
+/// A small per-thread cache avoids modifying the shared reader count for
+/// every placed descriptor. Addresses still come from the current record.
+struct ShapeCache([Option<(usize, Shape)>; 128]);
+impl ShapeCache {
+    const fn new() -> Self { Self([None; 128]) }
+    fn get(&mut self, index: usize, load: impl FnOnce() -> Option<Shape>) -> Option<Shape> {
+        let slot = index % self.0.len();
+        if let Some((key, shape)) = self.0[slot] {
+            if key == index { return Some(shape); }
+        }
+        let shape = load()?;
+        self.0[slot] = Some((index, shape));
+        Some(shape)
+    }
+}
+
+thread_local! {
+    static LOCAL_SHAPES: std::cell::RefCell<ShapeCache> = const { std::cell::RefCell::new(ShapeCache::new()) };
+}
+
+fn placed_view((unordered, resource, rest): Shape, address: u64) -> View {
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
 /// Whether constant buffer views and views of placed memory are named whole
 /// in their records ([`Views`]). On by default; `VICTORY_VIEW_INLINE=0`
 /// makes every view a table entry, as before.
@@ -1446,18 +1476,6 @@ impl Views {
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
-
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1530,7 +1548,7 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
         Ok(views) => views,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
+            let started = crate::metrics::Stamp::now();
             let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             waited(1, started);
             views
@@ -1543,7 +1561,7 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
         Ok(views) => views,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let started = std::time::Instant::now();
+            let started = crate::metrics::Stamp::now();
             let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
             waited(1, started);
             views
@@ -1775,7 +1793,18 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => {
+            let payload = payload(i, generation);
+            let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+            let index = (payload >> PLACED_ADDRESS_BITS) as usize;
+            static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let shape = if *CACHE.get_or_init(|| std::env::var_os("VICTORY_SHAPE_CACHE").is_some_and(|v| v == "1")) {
+                LOCAL_SHAPES.with(|cache| cache.borrow_mut().get(index, || views_read().shapes.get(index).copied()))
+            } else {
+                views_read().shapes.get(index).copied()
+            }?;
+            Some(placed_view(shape, address))
+        }
         _ => None,
     }
 }
@@ -2142,6 +2171,27 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shape_cache_preserves_collisions_late_publication_and_record_addresses() {
+        let mut cache = super::ShapeCache::new();
+        let first = (false, [7; 14], [11; 14]);
+        let other = (true, [17; 14], [19; 14]);
+        assert_eq!(cache.get(5, || None), None);
+        assert_eq!(cache.get(5, || Some(first)), Some(first));
+        assert_eq!(cache.get(5, || panic!("cached immutable shape")), Some(first));
+        assert_eq!(cache.get(133, || Some(other)), Some(other));
+        assert_eq!(cache.get(5, || Some(first)), Some(first));
+        for address in [0x1234u64, 0x12_3456_7890] {
+            let view = super::placed_view(cache.get(5, || unreachable!()).unwrap(), address);
+            let super::View::Placed(unordered, resource, desc) = view else { panic!("placed view") };
+            assert!(!unordered);
+            assert_eq!(resource, first.1);
+            assert_eq!(u64::from(desc[10]) | u64::from(desc[11]) << 32, address);
+            assert_eq!(&desc[..10], &first.2[..10]);
+            assert_eq!(&desc[12..], &first.2[10..]);
+        }
+    }
+
     use super::*;
     use crate::object::{S_OK, slot};
 

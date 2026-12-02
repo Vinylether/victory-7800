@@ -50,6 +50,7 @@ const CREATE_FRAMEGENERATION_HUDLESS: u64 = 0x0002_0009;
 const CREATE_SWAPCHAIN_FOR_HWND_DX12: u64 = 0x0003_0006;
 const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
+const CONFIGURE_SWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
 /// The versions our structures are those of.
 const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
 /// The swap chain's, newest first: SDK 2.4.0's (4.0.0), then SDK 2.3.0's
@@ -195,6 +196,23 @@ struct Version {
 }
 
 #[repr(C)]
+struct ConfigureSwapChainKeyValue {
+    header: Header,
+    key: u64,
+    value: u64,
+    pointer: *mut c_void,
+}
+
+#[repr(C)]
+struct FramePacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_for_fence: bool,
+}
+
+#[repr(C)]
 struct CreateFrameGeneration {
     header: Header,
     flags: u32,
@@ -210,6 +228,21 @@ struct CreateBackend {
 }
 
 type FrameGenerationCallback = unsafe extern "C" fn(params: *mut Header, user: *mut c_void) -> u32;
+
+// FidelityFX SDK 2.4.0 ffxDispatchDescFrameGeneration. Diagnostic reads only.
+#[repr(C)]
+struct GenerateDescription {
+    header: Header,
+    command_list: *mut c_void,
+    present_color: Resource,
+    outputs: [Resource; 4],
+    num_generated_frames: u32,
+    reset: bool,
+    transfer_function: u32,
+    luminance: [f32; 2],
+    generation_rect: Rect,
+    frame_id: u64,
+}
 
 #[repr(C)]
 struct ConfigureFrameGeneration {
@@ -455,6 +488,26 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
+    if std::env::var_os("VICTORY_FSR_WAIT").is_some_and(|v| v == "1") {
+        // SDK-supported scheduling option. Keep its default timing margins;
+        // sleep before the final spin and use completion events for fences.
+        let mut tuning = FramePacingTuning {
+            safety_margin_ms: 0.1,
+            variance_factor: 0.1,
+            allow_hybrid_spin: true,
+            hybrid_spin_time: 2,
+            allow_wait_for_fence: true,
+        };
+        let configure = ConfigureSwapChainKeyValue {
+            header: Header::new(CONFIGURE_SWAPCHAIN_KEYVALUE_DX12),
+            key: 2,
+            value: 0,
+            pointer: (&raw mut tuning).cast(),
+        };
+        // The SDK copies these tuning fields during this call.
+        let code = unsafe { (ffx.configure)(&mut *context, (&raw const configure).cast()) };
+        tracing::info!(code, "FSR swap-chain hybrid waits requested");
+    }
     *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None, bars: super::fg_rect::Bars::new() });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
@@ -521,7 +574,32 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
     // SAFETY: `user` is the boxed frame generation context the configuration
     // named; `params` the swap chain's dispatch description.
-    unsafe { (ffx.dispatch)(user.cast(), params) }
+    let code = unsafe { (ffx.dispatch)(user.cast(), params) };
+    if stats() {
+        GENERATE_CALLS.fetch_add(1, Relaxed);
+        // The swap chain supplies this documented dispatch structure.
+        if !params.is_null() && unsafe { (*params).kind } == 0x0002_0003 {
+            let generated = unsafe { &*params.cast::<GenerateDescription>() };
+            GENERATED_FRAMES.fetch_add(u64::from(generated.num_generated_frames), Relaxed);
+            GENERATE_RESETS.fetch_add(u64::from(generated.reset), Relaxed);
+        }
+        if code != OK {
+            GENERATE_FAILED.fetch_add(1, Relaxed);
+            once!(warn, code, "FSR generation callback failed");
+        }
+    }
+    code
+}
+
+static GENERATE_CALLS: AtomicU64 = AtomicU64::new(0);
+static GENERATE_FAILED: AtomicU64 = AtomicU64::new(0);
+static RESET_CALLS: AtomicU64 = AtomicU64::new(0);
+static GENERATED_FRAMES: AtomicU64 = AtomicU64::new(0);
+static GENERATE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+fn stats() -> bool {
+    static STATS: OnceLock<bool> = OnceLock::new();
+    *STATS.get_or_init(|| std::env::var_os("VICTORY_FSR_STATS").is_some_and(|v| v == "1"))
 }
 
 /// Into `list` (the last list before our Present, on the same queue): with a
@@ -682,6 +760,23 @@ pub(crate) fn before_present(
         }
     }
     let on = prepared && wanted;
+    if stats() {
+        if fresh.as_ref().is_some_and(|inputs| inputs.camera.reset) {
+            RESET_CALLS.fetch_add(1, Relaxed);
+        }
+        if frame_id.is_multiple_of(120) {
+            let native_presents = unsafe { swap_chain.GetLastPresentCount() }.ok();
+            let mut display_stats = DXGI_FRAME_STATISTICS::default();
+            let display_result = unsafe { swap_chain.GetFrameStatistics(&mut display_stats) };
+            tracing::warn!(frame_id, callbacks = GENERATE_CALLS.load(Relaxed),
+                failures = GENERATE_FAILED.load(Relaxed), resets = RESET_CALLS.load(Relaxed),
+                generated = GENERATED_FRAMES.load(Relaxed), callback_resets = GENERATE_RESETS.load(Relaxed),
+                ?native_presents, display_stats_ok = display_result.is_ok(),
+                displayed = display_stats.PresentCount, present_refresh = display_stats.PresentRefreshCount,
+                sync_refresh = display_stats.SyncRefreshCount, sync_qpc = display_stats.SyncQPCTime,
+                "FSR callback diagnostic counts");
+        }
+    }
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),
@@ -904,6 +999,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
         assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+        assert_eq!(std::mem::offset_of!(GenerateDescription, num_generated_frames), 264);
+        assert_eq!(std::mem::offset_of!(GenerateDescription, frame_id), 304);
+        assert_eq!(size_of::<GenerateDescription>(), 312);
+        assert_eq!(size_of::<ConfigureSwapChainKeyValue>(), 40);
+        assert_eq!(size_of::<FramePacingTuning>(), 20);
+        assert_eq!(std::mem::offset_of!(FramePacingTuning, hybrid_spin_time), 12);
     }
 
     #[test]

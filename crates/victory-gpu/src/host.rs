@@ -81,7 +81,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED: crate::retirement::Queue<Retired> = crate::retirement::Queue::new();
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -457,15 +457,39 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    // Optional coarse timing of reclamation, outside the per-draw hot path.
+    static PROFILE: OnceLock<bool> = OnceLock::new();
+    let profile = *PROFILE.get_or_init(|| std::env::var_os("VICTORY_SWEEP_PROFILE").is_some_and(|v| v == "1"));
+    let mut checkpoint = profile.then(std::time::Instant::now);
+    let mut stages = [0u64; 7];
+    macro_rules! checkpoint {
+        ($i:expr) => {
+            if let Some(previous) = checkpoint {
+                let next = std::time::Instant::now();
+                stages[$i] = next.duration_since(previous).as_micros() as u64;
+                checkpoint = Some(next);
+            }
+        };
+    }
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    checkpoint!(0);
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    checkpoint!(1);
     crate::pipeline::trim_library();
+    checkpoint!(2);
     crate::shadow::let_go_idle();
+    checkpoint!(3);
     crate::texture::let_go_idle();
+    checkpoint!(4);
     crate::resource::let_go_idle();
+    checkpoint!(5);
+    let _ = checkpoint;
+    if profile && stages.iter().sum::<u64>() > 30_000 {
+        tracing::warn!(?stages, "sweep profile: residency, pool, pipelines, shadows, textures, resources (microseconds)");
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -486,10 +510,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    RETIRED.push(started, Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
@@ -502,11 +523,11 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    RETIRED.push(started, Retired::Resource(object));
 }
 
 /// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
-pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     if objects.is_empty() {
         return;
     }
@@ -518,11 +539,7 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
         return;
     }
     RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    retired.reserve(objects.len());
-    for object in objects.drain(..) {
-        retired.push_back((started, Retired::Resource(object)));
-    }
+    RETIRED.extend(started, objects.into_iter().map(Retired::Resource));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -544,14 +561,8 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+    let done = RETIRED.ready(finished);
+    if done.is_empty() { return; }
     // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
     // before). The caller is the thread that lands flights and tells the
     // title the card is done: in run opt2-tl's timeline its stage "read-backs,
@@ -4472,7 +4483,7 @@ impl RelayBack {
         if self.work.is_empty() || self.found.is_some() {
             return;
         }
-        let scanning = std::time::Instant::now();
+        let scanning = crate::metrics::Stamp::now();
         // Looked through without a lock: a piece that changes meanwhile (a
         // later flight writing, the title's bytes going in) is found now or
         // by that flight's landing, and the merge looks again under the
@@ -4490,7 +4501,7 @@ impl RelayBack {
         let Some(found) = self.found else {
             return;
         };
-        let merging = std::time::Instant::now();
+        let merging = crate::metrics::Stamp::now();
         let mut written: Vec<u64> = Vec::new();
         if land::on() {
             // Pieces in the same block of title memory in one job, in order.
@@ -4503,7 +4514,7 @@ impl RelayBack {
             let jobs = land::jobs(&cut);
             let put: Vec<std::sync::atomic::AtomicU64> = self.work.iter().map(|_| Default::default()).collect();
             land::each(jobs.len(), &|j| {
-                let working = std::time::Instant::now();
+                let working = crate::metrics::Stamp::now();
                 let mut notes = land::Notes::default();
                 for &p in &order[jobs[j].clone()] {
                     let (i, at, n) = pieces[p];
@@ -5136,6 +5147,13 @@ impl Host {
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
     fn card_sent(&self) {
+        // This fence only measures idle gaps for the telemetry line. Real
+        // submission/resource-lifetime fences are separate. With telemetry
+        // disabled, do not signal a second fence or wake its observer after
+        // every submission (including small streaming uploads).
+        if !crate::metrics::enabled() {
+            return;
+        }
         let Some(clock) = self.card_clock() else {
             return;
         };
@@ -5825,7 +5843,7 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
-        let gathering = std::time::Instant::now();
+        let gathering = crate::metrics::Stamp::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -6005,7 +6023,7 @@ impl Host {
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
         }
-        let merging = std::time::Instant::now();
+        let merging = crate::metrics::Stamp::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
         let mut written = 0;
         if land::on() {
@@ -6014,7 +6032,7 @@ impl Host {
             let jobs = land::jobs(&titles);
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
-                let working = std::time::Instant::now();
+                let working = crate::metrics::Stamp::now();
                 if let Some(check) = &check {
                     for i in jobs[j].clone() {
                         // SAFETY: as below.
@@ -6074,7 +6092,7 @@ impl Host {
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
-        let landing = std::time::Instant::now();
+        let landing = crate::metrics::Stamp::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -6118,7 +6136,7 @@ impl Host {
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
-                let finishing = std::time::Instant::now();
+                let finishing = crate::metrics::Stamp::now();
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -6136,7 +6154,7 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
-        let mut telling = std::time::Instant::now();
+        let mut telling = crate::metrics::Stamp::now();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
@@ -9080,7 +9098,7 @@ impl HostList {
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
+                    let started = crate::metrics::Stamp::now();
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -9114,12 +9132,12 @@ impl HostList {
                         bytes += len as u64;
                         continue;
                     }
-                    let started = std::time::Instant::now();
+                    let started = crate::metrics::Stamp::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     (started, len)
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let started = crate::metrics::Stamp::now();
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
@@ -9145,7 +9163,7 @@ impl HostList {
                 Step::Run(work) | Step::Host(work, _) => {
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
-                    let started = std::time::Instant::now();
+                    let started = crate::metrics::Stamp::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                         // (It may write anywhere, a heap's records too.)
@@ -9175,7 +9193,7 @@ impl HostList {
                     // askings a frame).
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
-                    let snapshot = std::time::Instant::now();
+                    let snapshot = crate::metrics::Stamp::now();
                     shadow.writing(*address, *len);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9194,7 +9212,7 @@ impl HostList {
                     continue;
                 }
                 Step::Plane((_, len), fill) => {
-                    let started = std::time::Instant::now();
+                    let started = crate::metrics::Stamp::now();
                     fill();
                     PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     PREPARING[3].fetch_add(*len as u64, Ordering::Relaxed);
@@ -9341,16 +9359,16 @@ fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
 }
 
 /// Counts into [`SPLIT`], or [`SEND_SPLIT`].
-struct Split(std::cell::Cell<std::time::Instant>, &'static [std::sync::atomic::AtomicU64; 16]);
+struct Split(std::cell::Cell<crate::metrics::Stamp>, &'static [std::sync::atomic::AtomicU64; 16]);
 
 impl Split {
     fn begin() -> Split {
-        Split(std::cell::Cell::new(std::time::Instant::now()), &SPLIT)
+        Split(std::cell::Cell::new(crate::metrics::Stamp::now()), &SPLIT)
     }
 
     /// On the thread that sends published submissions.
     fn begin_sending() -> Split {
-        Split(std::cell::Cell::new(std::time::Instant::now()), &SEND_SPLIT)
+        Split(std::cell::Cell::new(crate::metrics::Stamp::now()), &SEND_SPLIT)
     }
 
     /// Nanoseconds since the last part.
@@ -9360,7 +9378,7 @@ impl Split {
 
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
-        let now = std::time::Instant::now();
+        let now = crate::metrics::Stamp::now();
         self.1[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
     }
 }
@@ -9922,7 +9940,7 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
-        let started = std::time::Instant::now();
+        let started = crate::metrics::Stamp::now();
         if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
             Self::update(&shadow, from, to);
         }
@@ -9934,7 +9952,7 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
-        let started = std::time::Instant::now();
+        let started = crate::metrics::Stamp::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
@@ -10031,7 +10049,7 @@ impl Batch {
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         let _flush = crate::timeline::span("refreshes of copies");
-        let started = std::time::Instant::now();
+        let started = crate::metrics::Stamp::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
@@ -10125,7 +10143,7 @@ impl Batch {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
-        let started = std::time::Instant::now();
+        let started = crate::metrics::Stamp::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
@@ -10149,7 +10167,7 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
-        let started = std::time::Instant::now();
+        let started = crate::metrics::Stamp::now();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
@@ -10175,7 +10193,7 @@ impl Batch {
         }
         let _textures = crate::timeline::span("textures brought up to date");
         // The time counted is the time it took, not the threads' sum.
-        let started = std::time::Instant::now();
+        let started = crate::metrics::Stamp::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
         let due = std::mem::take(&mut self.due);
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
@@ -10189,7 +10207,7 @@ impl Batch {
         if self.refreshes.is_empty() {
             return;
         }
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
+        let (began, all) = (crate::metrics::Stamp::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -10205,7 +10223,7 @@ impl Batch {
         const FEW: usize = 256;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
-            let started = std::time::Instant::now();
+            let started = crate::metrics::Stamp::now();
             let all = self.refreshes.len();
             {
                 let j = crate::watch::read_journal();
@@ -10218,7 +10236,7 @@ impl Batch {
         // not one per copy.
         let ahead = !crate::watch::kept() && self.refreshes.len() > 1;
         if ahead {
-            let started = std::time::Instant::now();
+            let started = crate::metrics::Stamp::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
@@ -10232,7 +10250,7 @@ impl Batch {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
-            let started = std::time::Instant::now();
+            let started = crate::metrics::Stamp::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
@@ -10943,400 +10961,404 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
-            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
-        });
-        let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
-        let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
-        });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
-        let indirect = crate::list::take_indirect() as f64 / frames;
-        let left_out = crate::pipeline::take_left_out() as f64 / frames;
-        let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
-        let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-        let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
-        let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
-        tracing::info!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
-        );
-        crate::indirect::merge::line(frames);
-        crate::shadow::exact_line(frames);
-        crate::descriptor::sync_line(frames);
-        late_line(frames);
-        crate::queue::behind_line(frames);
-        crate::streamline::line(frames);
-        card_clock_line(frames, ms);
-        two_queues::line(frames);
-        #[cfg(feature = "diagnostics")]
-        spans::line(frames);
-        crate::shadow::back_line(frames);
-        submit_split_line(frames);
-        fresh_open_line(frames);
-        crate::heap_marks::line(frames);
-        #[cfg(feature = "diagnostics")]
-        split_line(frames);
-        {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
-                tracing::info!(
-                    "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
-                    if rehash_runs() { "on" } else { "off" }
-                );
-            }
-        }
-        {
-            let [own, asking, still, all] =
-                [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-            if all >= 1.0 {
-                tracing::info!(
-                    "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
-                     is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
-                     hold still (the runtime remapping it); the rest is reading, hashing and detiling"
-                );
-            }
-            let [through, left, filled, short] =
-                [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if through + left + filled > 0.0 {
-                tracing::info!(
-                    "texture refreshes that did not wait for title memory to hold still, per frame (VICTORY_TEXTURE_NO_WAIT=1): \
-                     {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
-                     {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
-                     with less than was mapped (looked at again)"
-                );
-            }
-            let [read, waited] =
-                [0, 1].map(|i| crate::texture::EXACT_UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if read + waited > 0.0 {
-                tracing::info!(
-                    "exact texture refreshes (uploads before a bake) that found title memory being remapped, per frame: \
-                     {read:.1} read whole through the kernel without waiting, {waited:.1} waited (a page was not there) \
-                     (VICTORY_EXACT_NO_WAIT=0: all wait)"
-                );
-            }
-        }
-        {
-            let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if copies > 0.0 {
-                tracing::info!(
-                    "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
-                     (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
-                    if join_copies() { "on" } else { "off" }
-                );
-            }
-        }
-        // Passes over the heap's buffer views for shaders that pick them by index.
-        let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
-        let picked_ms =
-            crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
-        // Copies between depth textures and their colour twins, each way.
-        let [twin_to_depth, twin_to_colour] =
-            [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-        // Depth planes drawn from their twins.
-        let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
-        // Copies in the card's memory (`crate::shadow::cards`).
-        let card = crate::shadow::card_stats();
-        #[cfg(feature = "diagnostics")]
-        let slow = crate::watch::slow_asks();
-        // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
-        let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            self.logged = std::time::Instant::now();
+        // Telemetry only: avoid the resource census and driver queries when
+        // timings are disabled. Presentation clocks and the caption stay live.
+        if crate::metrics::enabled() {
+            // Of a frame, ms preparing submissions and ms waiting for the GPU.
+            let [cpu, gpu] = [0, 1].map(|i| {
+                SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+            });
+            let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
+                let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
+                PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            });
+            let [back_ms, back_mb] = [0, 1].map(|i| {
+                COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+            });
+            let dropped = crate::draw::take_dropped() as f64 / frames;
+            let indirect = crate::list::take_indirect() as f64 / frames;
+            let left_out = crate::pipeline::take_left_out() as f64 / frames;
+            let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
+            let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+            let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+            let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
             tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
-            crate::tiles::status();
+            crate::indirect::merge::line(frames);
+            crate::shadow::exact_line(frames);
+            crate::descriptor::sync_line(frames);
+            late_line(frames);
+            crate::queue::behind_line(frames);
+            crate::streamline::line(frames);
+            card_clock_line(frames, ms);
+            two_queues::line(frames);
+            #[cfg(feature = "diagnostics")]
+            spans::line(frames);
+            crate::shadow::back_line(frames);
+            submit_split_line(frames);
+            fresh_open_line(frames);
+            crate::heap_marks::line(frames);
+            #[cfg(feature = "diagnostics")]
+            split_line(frames);
             {
-                let [queued, due, away, partly, oldest, again] =
-                    [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
-                let [same, parts, tails] =
-                    [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+                if passes + compares + wc_left > 0.0 {
+                    tracing::info!(
+                        "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
+                         ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                         {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
+                        if rehash_runs() { "on" } else { "off" }
+                    );
+                }
+            }
+            {
+                let [own, asking, still, all] =
+                    [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+                if all >= 1.0 {
+                    tracing::info!(
+                        "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
+                         is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
+                         hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                    );
+                }
+                let [through, left, filled, short] =
+                    [0, 1, 2, 3].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if through + left + filled > 0.0 {
+                    tracing::info!(
+                        "texture refreshes that did not wait for title memory to hold still, per frame (VICTORY_TEXTURE_NO_WAIT=1): \
+                         {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
+                         {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
+                         with less than was mapped (looked at again)"
+                    );
+                }
+                let [read, waited] =
+                    [0, 1].map(|i| crate::texture::EXACT_UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if read + waited > 0.0 {
+                    tracing::info!(
+                        "exact texture refreshes (uploads before a bake) that found title memory being remapped, per frame: \
+                         {read:.1} read whole through the kernel without waiting, {waited:.1} waited (a page was not there) \
+                         (VICTORY_EXACT_NO_WAIT=0: all wait)"
+                    );
+                }
+            }
+            {
+                let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if copies > 0.0 {
+                    tracing::info!(
+                        "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
+                         (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
+                        if join_copies() { "on" } else { "off" }
+                    );
+                }
+            }
+            // Passes over the heap's buffer views for shaders that pick them by index.
+            let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
+            let picked_ms =
+                crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+            // Copies between depth textures and their colour twins, each way.
+            let [twin_to_depth, twin_to_colour] =
+                [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            // Depth planes drawn from their twins.
+            let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
+            // Copies in the card's memory (`crate::shadow::cards`).
+            let card = crate::shadow::card_stats();
+            #[cfg(feature = "diagnostics")]
+            let slow = crate::watch::slow_asks();
+            // Over the same frames as the counts above.
+            #[cfg(feature = "diagnostics")]
+            let drops = crate::pipeline::take_drops();
+            if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+                self.logged = std::time::Instant::now();
                 tracing::info!(
-                    "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest not uploaded yet written \
-                     {oldest} frames ago), {away} waiting for their memory, {partly} uploaded in part, {again} uploaded whole and \
-                     waiting to be looked at again; since the start: {} slots found uploaded already by \
-                     the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
-                     as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
-                     {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
-                     {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
-                     {} made slots found unmapped and made null",
-                    crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
-                    crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
-                    crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
-                    crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                    "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
+                    crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
-                // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                crate::tiles::status();
                 {
-                    let weighed = used.saturating_sub(blocks) + buffers + targets;
+                    let [queued, due, away, partly, oldest, again] =
+                        [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+                    let [same, parts, tails] =
+                        [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
                     tracing::info!(
-                        "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
-                         card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB): {}",
-                        line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < line { "room" } else { "no room, new textures wait" }
+                        "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest not uploaded yet written \
+                         {oldest} frames ago), {away} waiting for their memory, {partly} uploaded in part, {again} uploaded whole and \
+                         waiting to be looked at again; since the start: {} slots found uploaded already by \
+                         the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
+                         as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
+                         {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
+                         {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
+                         {} made slots found unmapped and made null",
+                        crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
+                        crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
+                        crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[0].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[1].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
+                        crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
+                    );
+                    // What the queue's room test (`crate::resource::room`) weighs.
+                    if let Some([budget, used, blocks, buffers, targets, line]) =
+                        crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                    {
+                        let weighed = used.saturating_sub(blocks) + buffers + targets;
+                        tracing::info!(
+                            "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
+                             card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
+                             {line} MB ({:.1} % of a budget of {budget} MB): {}",
+                            line as f64 * 100.0 / budget.max(1) as f64,
+                            if weighed < line { "room" } else { "no room, new textures wait" }
+                        );
+                    }
+                    let [looks, mapped, same, staged, all, made, views] =
+                        [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+                    let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
+                    let parts = crate::draw::HEAP_TEXTURE_REST.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
+                    let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
+                    let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    if all > 0 {
+                        tracing::info!(
+                            "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \
+                             again at slots uploaded whole, {mapped} ms asking what of a texture's memory is mapped, {same} ms asking \
+                             whether a host copy holds what memory holds, {made} ms making host copies (creation and residency), \
+                             {views} ms making the slots' views, {staged} ms staging uploads, {} ms the rest; uploaded since the start: \
+                             {} textures, {} MB",
+                            all.saturating_sub(looks + mapped + same + staged + made + views),
+                            crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+                            crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20
+                        );
+                    }
+                    let served = crate::descriptor::host::SERVED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    if served[0] + served[3] > 0 {
+                        tracing::info!(
+                            "textures picked by index served for the first time in the last 5 seconds: {} at their first look, \
+                             {:.1} frames after they were due ({} at most: the pass's own lateness), {} after their memory was \
+                             found not there, {:.1} frames after their write ({} at most)",
+                            served[0],
+                            served[1] as f64 / served[0].max(1) as f64,
+                            served[2],
+                            served[3],
+                            served[4] as f64 / served[3].max(1) as f64,
+                            served[5]
+                        );
+                    }
+                    if all > 0 || parts[7] > 0 {
+                        let [queue, records, prints, ahead, shown, whole, checks, before] = parts;
+                        let [n_frame, n_early, n_bake, t_frame, t_early, t_bake, at_time, at_bytes] = passes;
+                        tracing::info!(
+                            "the pass over textures picked by index, its rest in the last 5 seconds: {queue} ms telling the queue \
+                             what came of each slot, {records} ms reading the slots' records, {prints} ms fingerprints after uploads \
+                             and looks that found the host copy the same, {ahead} ms handing first uploads to the copy queue ahead, \
+                             {shown} ms slots shown after their upload, flipped or made at once, {whole} ms asking whether a staged \
+                             texture's memory is all there, {checks} ms other checks, {} ms not told apart; waited for locks: the \
+                             queue's {} ms by the pass ({} ms by other threads), the views' {} ms by the pass ({} ms by other threads); \
+                             {before} ms before the passes' loops (not in the line above); passes: {n_frame} the frame's ({} ms), \
+                             {n_early} early ({} ms), {n_bake} before bakes ({} ms), {at_time} stopped at their time, {at_bytes} at their \
+                             bytes; slots taken {}: {} looked at again and unchanged, {} memory not there, {} no more of it there, \
+                             {} nothing to bring up to date, {} held back for room, {} the same as their host copy, {} uploaded \
+                             ahead, {} uploaded in the pass's list, {} read through tables",
+                            rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks),
+                            waits[0],
+                            waits[1],
+                            waits[2],
+                            waits[3],
+                            t_frame / 1_000_000,
+                            t_early / 1_000_000,
+                            t_bake / 1_000_000,
+                            slots[0],
+                            slots[1],
+                            slots[2],
+                            slots[3],
+                            slots[4],
+                            slots[5],
+                            slots[6],
+                            slots[7],
+                            slots[8],
+                            slots[9],
+                        );
+                    }
+                    let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    let nothing = crate::draw::HEAP_TEXTURE_NOTHING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                    let ahead_of = crate::draw::HEAP_TEXTURE_BEFORE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
+                    if all > 0 || parts[7] > 0 {
+                        let [made_ns, after_ns, flipped_ns, made, after, flipped] = shown;
+                        let [due_by_memory, remade, due_list] = ahead_of;
+                        tracing::info!(
+                            "the pass over textures picked by index, its parts in the last 5 seconds: slots shown: {} ms made at \
+                             once ({made}), {} ms shown after their upload ({after}), {} ms flipped ({flipped}); nothing to bring \
+                             up to date: {} views of textures the host writes, {} without a texture, {} the host's own texture, {} of \
+                             them made at once; before the loops: {due_by_memory} ms making slots due, {remade} ms views made again \
+                             and slots flipped, {due_list} ms taking the slots due, {} ms the rest",
+                            made_ns / 1_000_000,
+                            after_ns / 1_000_000,
+                            flipped_ns / 1_000_000,
+                            nothing[0],
+                            nothing[1],
+                            nothing[2],
+                            nothing[3],
+                            parts[7].saturating_sub(due_by_memory + remade + due_list),
+                        );
+                    }
+                    if crate::descriptor::host::show_new_later() {
+                        tracing::info!(
+                            "slots of textures made while lists sent before them ran, shown once those had run \
+                             (VICTORY_SHOW_NEW_LATER=1), since the start: {}",
+                            crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
+                        );
+                    }
+                    // The queue's lock by place (`crate::descriptor::queue_site`).
+                    let lock = crate::descriptor::QUEUE_LOCK.each_ref().map(|row| row.each_ref().map(|n| n.swap(0, Ordering::Relaxed)));
+                    let [taken, waited, held, skipped] = lock;
+                    if taken.iter().sum::<u64>() + skipped.iter().sum::<u64>() > 0 {
+                        let ms = |ns: u64| ns / 1_000_000;
+                        tracing::info!(
+                            "the texture queue's lock in the last 5 seconds: taken {} times ({} by the pass asking of or telling of a \
+                             slot, {} taking the slots due, {} making slots due, {} noting a slot's record, {} by table reads, {} for \
+                             stale views, {} else); waited for {} ms ({}, {}, {}, {}, {}, {}, {} ms by the same places); held {} ms \
+                             taking the slots due, {} ms making slots due, {} ms for stale views; not taken {} times, as nothing would \
+                             have changed ({} noting a slot's record, {} by table reads, {} for stale views); since the start, {} slots \
+                             taken out by a table read after the first of their frame (VICTORY_TABLED_REREAD=1), {} records of textures \
+                             the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)",
+                            taken.iter().sum::<u64>(),
+                            taken[0],
+                            taken[1],
+                            taken[2],
+                            taken[3],
+                            taken[4],
+                            taken[5],
+                            taken[6],
+                            ms(waited.iter().sum::<u64>()),
+                            ms(waited[0]),
+                            ms(waited[1]),
+                            ms(waited[2]),
+                            ms(waited[3]),
+                            ms(waited[4]),
+                            ms(waited[5]),
+                            ms(waited[6]),
+                            ms(held[1]),
+                            ms(held[2]),
+                            ms(held[5]),
+                            skipped.iter().sum::<u64>(),
+                            skipped[3],
+                            skipped[4],
+                            skipped[5],
+                            crate::descriptor::host::TABLED_WRITES[2].load(Ordering::Relaxed),
+                            crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed),
+                        );
+                    }
+                }
+                crate::pool::log();
+                if crate::resource::held_only() {
+                    let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
+                    let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
+                         levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
+                         {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
+                         out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
+                         {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
+                        bytes >> 20,
+                        whole >> 20,
+                        crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
+                        crate::pool::texture_room() >> 20,
+                        crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
+                        crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
+                            / 1e3
+                            / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
+                        crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                     );
                 }
-                let [looks, mapped, same, staged, all, made, views] =
-                    [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);
-                let rest = all.saturating_sub(looks + mapped + same + staged + made + views);
-                let parts = crate::draw::HEAP_TEXTURE_REST.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
-                let waits = crate::descriptor::LOCK_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
-                let passes = crate::draw::HEAP_TEXTURE_PASSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-                let slots = crate::draw::HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-                if all > 0 {
+                {
+                    let mode = crate::watch::page_writes();
+                    let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
+                    let [kept, dropped, slots, uploaded] =
+                        [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
                     tracing::info!(
-                        "the pass over textures picked by index, in the last 5 seconds: {all} ms in all, of them {looks} ms looking \
-                         again at slots uploaded whole, {mapped} ms asking what of a texture's memory is mapped, {same} ms asking \
-                         whether a host copy holds what memory holds, {made} ms making host copies (creation and residency), \
-                         {views} ms making the slots' views, {staged} ms staging uploads, {} ms the rest; uploaded since the start: \
-                         {} textures, {} MB",
-                        all.saturating_sub(looks + mapped + same + staged + made + views),
-                        crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
-                        crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20
+                        "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
+                        bytes >> 20,
+                        if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
+                        if mode & 4 != 0 { "told as well" } else { "counted only" },
+                        if mode & 2 != 0 { "made due again" } else { "left as they were" }
                     );
                 }
-                let served = crate::descriptor::host::SERVED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-                if served[0] + served[3] > 0 {
-                    tracing::info!(
-                        "textures picked by index served for the first time in the last 5 seconds: {} at their first look, \
-                         {:.1} frames after they were due ({} at most: the pass's own lateness), {} after their memory was \
-                         found not there, {:.1} frames after their write ({} at most)",
-                        served[0],
-                        served[1] as f64 / served[0].max(1) as f64,
-                        served[2],
-                        served[3],
-                        served[4] as f64 / served[3].max(1) as f64,
-                        served[5]
-                    );
-                }
-                if all > 0 || parts[7] > 0 {
-                    let [queue, records, prints, ahead, shown, whole, checks, before] = parts;
-                    let [n_frame, n_early, n_bake, t_frame, t_early, t_bake, at_time, at_bytes] = passes;
-                    tracing::info!(
-                        "the pass over textures picked by index, its rest in the last 5 seconds: {queue} ms telling the queue \
-                         what came of each slot, {records} ms reading the slots' records, {prints} ms fingerprints after uploads \
-                         and looks that found the host copy the same, {ahead} ms handing first uploads to the copy queue ahead, \
-                         {shown} ms slots shown after their upload, flipped or made at once, {whole} ms asking whether a staged \
-                         texture's memory is all there, {checks} ms other checks, {} ms not told apart; waited for locks: the \
-                         queue's {} ms by the pass ({} ms by other threads), the views' {} ms by the pass ({} ms by other threads); \
-                         {before} ms before the passes' loops (not in the line above); passes: {n_frame} the frame's ({} ms), \
-                         {n_early} early ({} ms), {n_bake} before bakes ({} ms), {at_time} stopped at their time, {at_bytes} at their \
-                         bytes; slots taken {}: {} looked at again and unchanged, {} memory not there, {} no more of it there, \
-                         {} nothing to bring up to date, {} held back for room, {} the same as their host copy, {} uploaded \
-                         ahead, {} uploaded in the pass's list, {} read through tables",
-                        rest.saturating_sub(queue + records + prints + ahead + shown + whole + checks),
-                        waits[0],
-                        waits[1],
-                        waits[2],
-                        waits[3],
-                        t_frame / 1_000_000,
-                        t_early / 1_000_000,
-                        t_bake / 1_000_000,
-                        slots[0],
-                        slots[1],
-                        slots[2],
-                        slots[3],
-                        slots[4],
-                        slots[5],
-                        slots[6],
-                        slots[7],
-                        slots[8],
-                        slots[9],
-                    );
-                }
-                let shown = crate::draw::HEAP_TEXTURE_SHOWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-                let nothing = crate::draw::HEAP_TEXTURE_NOTHING.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-                let ahead_of = crate::draw::HEAP_TEXTURE_BEFORE.each_ref().map(|n| n.swap(0, Ordering::Relaxed) / 1_000_000);
-                if all > 0 || parts[7] > 0 {
-                    let [made_ns, after_ns, flipped_ns, made, after, flipped] = shown;
-                    let [due_by_memory, remade, due_list] = ahead_of;
-                    tracing::info!(
-                        "the pass over textures picked by index, its parts in the last 5 seconds: slots shown: {} ms made at \
-                         once ({made}), {} ms shown after their upload ({after}), {} ms flipped ({flipped}); nothing to bring \
-                         up to date: {} views of textures the host writes, {} without a texture, {} the host's own texture, {} of \
-                         them made at once; before the loops: {due_by_memory} ms making slots due, {remade} ms views made again \
-                         and slots flipped, {due_list} ms taking the slots due, {} ms the rest",
-                        made_ns / 1_000_000,
-                        after_ns / 1_000_000,
-                        flipped_ns / 1_000_000,
-                        nothing[0],
-                        nothing[1],
-                        nothing[2],
-                        nothing[3],
-                        parts[7].saturating_sub(due_by_memory + remade + due_list),
-                    );
-                }
-                if crate::descriptor::host::show_new_later() {
-                    tracing::info!(
-                        "slots of textures made while lists sent before them ran, shown once those had run \
-                         (VICTORY_SHOW_NEW_LATER=1), since the start: {}",
-                        crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
-                    );
-                }
-                // The queue's lock by place (`crate::descriptor::queue_site`).
-                let lock = crate::descriptor::QUEUE_LOCK.each_ref().map(|row| row.each_ref().map(|n| n.swap(0, Ordering::Relaxed)));
-                let [taken, waited, held, skipped] = lock;
-                if taken.iter().sum::<u64>() + skipped.iter().sum::<u64>() > 0 {
-                    let ms = |ns: u64| ns / 1_000_000;
-                    tracing::info!(
-                        "the texture queue's lock in the last 5 seconds: taken {} times ({} by the pass asking of or telling of a \
-                         slot, {} taking the slots due, {} making slots due, {} noting a slot's record, {} by table reads, {} for \
-                         stale views, {} else); waited for {} ms ({}, {}, {}, {}, {}, {}, {} ms by the same places); held {} ms \
-                         taking the slots due, {} ms making slots due, {} ms for stale views; not taken {} times, as nothing would \
-                         have changed ({} noting a slot's record, {} by table reads, {} for stale views); since the start, {} slots \
-                         taken out by a table read after the first of their frame (VICTORY_TABLED_REREAD=1), {} records of textures \
-                         the host writes left out of the queue (VICTORY_QUEUE_HOST_TEXTURES=0)",
-                        taken.iter().sum::<u64>(),
-                        taken[0],
-                        taken[1],
-                        taken[2],
-                        taken[3],
-                        taken[4],
-                        taken[5],
-                        taken[6],
-                        ms(waited.iter().sum::<u64>()),
-                        ms(waited[0]),
-                        ms(waited[1]),
-                        ms(waited[2]),
-                        ms(waited[3]),
-                        ms(waited[4]),
-                        ms(waited[5]),
-                        ms(waited[6]),
-                        ms(held[1]),
-                        ms(held[2]),
-                        ms(held[5]),
-                        skipped.iter().sum::<u64>(),
-                        skipped[3],
-                        skipped[4],
-                        skipped[5],
-                        crate::descriptor::host::TABLED_WRITES[2].load(Ordering::Relaxed),
-                        crate::descriptor::host::HOST_TEXTURES_LEFT_OUT.load(Ordering::Relaxed),
-                    );
-                }
-            }
-            crate::pool::log();
-            if crate::resource::held_only() {
-                let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
-                let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
+                #[cfg(feature = "diagnostics")]
                 tracing::info!(
-                    "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
-                     levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
-                     {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
-                     out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                     {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
-                    bytes >> 20,
-                    whole >> 20,
-                    crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
-                    crate::pool::texture_room() >> 20,
-                    crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
-                    crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
-                        / 1e3
-                        / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
-                    crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
+                    "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
+                    slow[0] as f64 / frames,
+                    slow[1] as f64 / 1e3 / frames,
+                    slow[2] as f64 / 1e3
                 );
-            }
-            {
-                let mode = crate::watch::page_writes();
-                let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
-                let [kept, dropped, slots, uploaded] =
-                    [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
-                tracing::info!(
-                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
-                    bytes >> 20,
-                    if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
-                    if mode & 4 != 0 { "told as well" } else { "counted only" },
-                    if mode & 2 != 0 { "made due again" } else { "left as they were" }
-                );
-            }
-            #[cfg(feature = "diagnostics")]
-            tracing::info!(
-                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
-                slow[2] as f64 / 1e3
-            );
-            if crate::shadow::cards() {
-                let per_frame = |i: usize| card[i] as f64 / frames;
-                tracing::info!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
-                     {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
-                    card[7],
-                    card[8] >> 20,
-                    card[9] >> 20,
-                    per_frame(0) / 1e6,
-                    per_frame(1),
-                    per_frame(2),
-                    per_frame(3),
-                    per_frame(4) / 1e6,
-                    per_frame(5),
-                    per_frame(6) / 1e3
-                );
-            }
-            let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
-            tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
-                 {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
-                 ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
-                 textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
-                 raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
-                picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
-                picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
-                picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
-                picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
-                du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
-                du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
-                du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
-                du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
-                refused = format!(
-                    "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
-                    crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
-                    crate::shadow::OWN_MADE.load(Ordering::Relaxed),
-                    crate::resource::TWINS[0].load(Ordering::Relaxed),
-                    crate::resource::TWINS[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
-                ),
-                making = crate::pipeline::making(),
-                placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
-            );
-            #[cfg(feature = "diagnostics")]
-            {
-                let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                tracing::info!(
-                    "what shaders wrote put into title memory per frame (VICTORY_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
-                    put[0],
-                    put[1],
-                    put[2] / 1e6,
-                    put[3]
-                );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                for (why, n) in drops.iter().take(40) {
+                if crate::shadow::cards() {
+                    let per_frame = |i: usize| card[i] as f64 / frames;
                     tracing::info!(
-                        "dropped {:.1}/frame without a host pipeline: {why}",
-                        *n as f64 / frames
+                        "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                         {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
+                         ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                        card[7],
+                        card[8] >> 20,
+                        card[9] >> 20,
+                        per_frame(0) / 1e6,
+                        per_frame(1),
+                        per_frame(2),
+                        per_frame(3),
+                        per_frame(4) / 1e6,
+                        per_frame(5),
+                        per_frame(6) / 1e3
                     );
+                }
+                let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+                tracing::info!(
+                    "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                     {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
+                     GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                     {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
+                     ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                     textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
+                     {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
+                     raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
+                    picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+                    picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
+                    picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+                    picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
+                    du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
+                    du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
+                    du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
+                    du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+                    refused = format!(
+                        "{} ({} copies made of views off their buffer's elements); depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                        crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+                        crate::shadow::OWN_MADE.load(Ordering::Relaxed),
+                        crate::resource::TWINS[0].load(Ordering::Relaxed),
+                        crate::resource::TWINS[1].load(Ordering::Relaxed),
+                        crate::resource::PLANES[1].load(Ordering::Relaxed),
+                        crate::resource::PLANES[2].load(Ordering::Relaxed)
+                    ),
+                    making = crate::pipeline::making(),
+                    placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+                    objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
+                );
+                #[cfg(feature = "diagnostics")]
+                {
+                    let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    tracing::info!(
+                        "what shaders wrote put into title memory per frame (VICTORY_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
+                        put[0],
+                        put[1],
+                        put[2] / 1e6,
+                        put[3]
+                    );
+                    traffic::line(self.copy_stats_frames as f64);
+                    crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                    for (why, n) in drops.iter().take(40) {
+                        tracing::info!(
+                            "dropped {:.1}/frame without a host pipeline: {why}",
+                            *n as f64 / frames
+                        );
+                    }
                 }
             }
         }

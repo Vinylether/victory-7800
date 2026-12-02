@@ -1914,11 +1914,16 @@ pub(crate) struct Hot(bool);
 /// Keeps the helpers awake for a while ([`passes_hot_us`]): taken where a
 /// submission's preparing begins, dropped where it ends.
 pub(crate) fn hot() -> Hot {
-    if passes_hot_us() == 0 {
+    let most = passes_hot_us();
+    if most == 0 {
         return Hot(false);
     }
     let workers = workers();
-    workers.busy_at.store(now_us(), Ordering::Relaxed);
+    // `1` is wake-only: a clock read can outlast this entire window on
+    // virtual machines. Wake helpers, but do not time a busy-wait.
+    if most > 1 {
+        workers.busy_at.store(now_us(), Ordering::Relaxed);
+    }
     if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
         // Woken now, they are awake when the first pass comes.
         let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1938,7 +1943,7 @@ impl Drop for Hot {
 /// With [`hot`]: whether an idle helper is to stay awake.
 fn stay_awake(workers: &Workers) -> bool {
     let most = passes_hot_us();
-    most != 0
+    most > 1
         && workers.hot.load(Ordering::Acquire) > 0
         && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
 }
@@ -2027,10 +2032,14 @@ fn workers() -> &'static Workers {
                         }
                         // (Woken by `hot`, or for a job another took.)
                     };
-                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    if passes_hot_us() > 1 {
+                        workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    }
                     let _working = crate::timeline::span("a job for another thread");
                     job();
-                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    if passes_hot_us() > 1 {
+                        workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    }
                 }
             });
         }
@@ -2040,7 +2049,7 @@ fn workers() -> &'static Workers {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+fn wide(mut jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -2049,34 +2058,42 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    // Keep one job local: no queue round trip, wrapper allocation or
+    // completion update for work the submitting thread can do itself.
+    let local = jobs.pop().expect("at least two jobs");
     // Helpers woken: one for each job beyond the one this thread takes
     // first, at most all of them. All were woken for every call (4 for 2
     // jobs), and those that found nothing went back to sleep; a helper busy
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
-    let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let count = jobs.len();
+    let wake = count.min(wide_threads());
+    let left = Arc::new((AtomicUsize::new(count), Mutex::new(()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                // Publish all job writes through the completion counter.
+                // Only the last worker needs the sleep/wake mutex. Taking
+                // it before notification pairs with the waiter's check,
+                // so a completion between checking and sleeping is safe.
+                if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _sleep = left.1.lock().unwrap_or_else(|e| e.into_inner());
+                    left.2.notify_all();
                 }
             }));
         }
+        workers.there.fetch_add(count, Ordering::AcqRel);
     }
     if wake >= wide_threads() {
         workers.more.notify_all();
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
-    loop {
+    local();
+    while left.0.load(Ordering::Acquire) != 0 {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
             Some(job) => {
@@ -2086,10 +2103,13 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| left.0.load(Ordering::Acquire) == 0);
+    if left.0.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut sleep = left.1.lock().unwrap_or_else(|e| e.into_inner());
+    while left.0.load(Ordering::Acquire) != 0 {
+        sleep = left.2.wait(sleep).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2426,17 +2446,19 @@ mod wide_tests {
     /// once, and `wide` returns only when all have.
     #[test]
     fn hot_helpers_run_every_job() {
-        super::set_passes_hot(Some(2000));
-        let hot = super::hot();
-        for n in [2usize, 3, 7, 40, 1000] {
-            let done = Arc::new(AtomicUsize::new(0));
-            let seen = done.clone();
-            super::wide_each(n, move |_| {
-                seen.fetch_add(1, Ordering::Relaxed);
-            });
-            assert_eq!(done.load(Ordering::Relaxed), n);
+        for mode in [0, 1, 2000] {
+            super::set_passes_hot(Some(mode));
+            let hot = super::hot();
+            for n in [2usize, 3, 7, 40, 1000] {
+                let done = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                let seen = done.clone();
+                super::wide_each(n, move |i| {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                });
+                assert!(done.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+            }
+            drop(hot);
         }
-        drop(hot);
         super::set_passes_hot(None);
     }
 
@@ -2457,6 +2479,29 @@ mod wide_tests {
             wide(jobs);
             assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
         }
+    }
+
+    #[test]
+    fn overlapping_batches_publish_every_job_before_returning() {
+        std::thread::scope(|threads| {
+            for producer in 0..8 {
+                threads.spawn(move || {
+                    for round in 0..64 {
+                        let n = 2 + (producer * 17 + round * 11) % 63;
+                        let done = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                        let jobs: Vec<Job> = (0..n).map(|i| {
+                            let done = done.clone();
+                            Box::new(move || {
+                                if i % 7 == 0 { std::thread::yield_now(); }
+                                done[i].fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        }).collect();
+                        wide(jobs);
+                        assert!(done.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+                    }
+                });
+            }
+        });
     }
 
     /// Copies cut into jobs copy every byte once: long ones, short ones
@@ -3411,16 +3456,22 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    let first = (a / PAGE).max(base);
+    let last = e.div_ceil(PAGE).min(base.saturating_add(copied.len()));
+    let mut next = written.partition_point(|&(page, _)| page < first);
+    let mut stale = Vec::new();
+    // Both spans are ordered. Walk the journal once instead of binary
+    // searching it again for every 64 KiB page of a large buffer.
+    for page in first..last {
+        while next < written.len() && written[next].0 < page {
+            next += 1;
+        }
+        let taken = copied[page - base];
+        if taken == 0 || written.get(next).is_some_and(|&(p, at)| p == page && at > taken) {
+            stale.push(page);
+        }
+    }
+    stale
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -3529,6 +3580,26 @@ mod parts_tests {
 #[cfg(test)]
 mod stale_tests {
     use super::*;
+
+    #[test]
+    fn ordered_stale_scan_matches_page_write_history() {
+        let base = 17;
+        for stride in [1, 2, 7, 31] {
+            let copied: Vec<u64> = (0..257).map(|i| (i % 6) as u64).collect();
+            let written: Vec<_> = (0..320).step_by(stride).map(|p| (p, (p % 9) as u64)).collect();
+            for first in [0, 16, 17, 18, 64, 257, 280] {
+                for len in [0, 1, 63, 257, 321] {
+                    let (a, e) = (first * PAGE + 3, (first + len) * PAGE + 17);
+                    let expected: Vec<_> = (a / PAGE..e.div_ceil(PAGE)).filter(|&page| {
+                        page.checked_sub(base).and_then(|i| copied.get(i)).is_some_and(|&taken| {
+                            taken == 0 || written.iter().any(|&(p, at)| p == page && at > taken)
+                        })
+                    }).collect();
+                    assert_eq!(stale_pages_in(base, &copied, a, e, &written), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn pages_never_taken_are_stale_written_or_not() {
@@ -5487,7 +5558,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        let waiting = std::time::Instant::now();
+        let waiting = crate::metrics::Stamp::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
@@ -5535,7 +5606,7 @@ impl Shadow {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
-        let waiting = std::time::Instant::now();
+        let waiting = crate::metrics::Stamp::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
