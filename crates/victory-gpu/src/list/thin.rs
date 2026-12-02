@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -264,8 +264,8 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
 /// call ([`in_order`]) and the microseconds the title waited before them.
-static CHUNKS: AtomicU64 = AtomicU64::new(0);
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CHUNKS: crate::metrics::Counter = crate::metrics::Counter::new(0);
+static STATS: [crate::metrics::Counter; 6] = [const { crate::metrics::Counter::new(0) }; 6];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

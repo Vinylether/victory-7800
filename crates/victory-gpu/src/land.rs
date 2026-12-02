@@ -29,7 +29,7 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -118,7 +118,7 @@ pub(crate) mod stat {
     pub(crate) const COUNT: usize = 26;
 }
 
-static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
+static STATS: [crate::metrics::Counter; stat::COUNT] = [const { crate::metrics::Counter::new(0) }; stat::COUNT];
 
 pub(crate) fn count(which: usize, n: u64) {
     STATS[which].fetch_add(n, Ordering::Relaxed);
@@ -515,7 +515,7 @@ fn taken() -> bool {
 
 /// Since the last frame-rate line: blocks landed in beside the guards, and
 /// those of them the copy was noted as up to date with.
-static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static TAKEN: [crate::metrics::Counter; 2] = [const { crate::metrics::Counter::new(0) }; 2];
 
 impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.

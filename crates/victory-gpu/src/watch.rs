@@ -737,17 +737,32 @@ pub(crate) fn first() -> bool {
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+pub(crate) struct AskedFirst(std::sync::Arc<std::sync::atomic::AtomicU32>);
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
-        let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        let pending = 0u32;
+        while self.0.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            // SAFETY: a stable aligned atomic word held by our Arc. Windows
+            // compares it with `pending` before sleeping, so a completion
+            // between the load above and this call cannot lose its wake.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitOnAddress(
+                    self.0.as_ptr().cast(),
+                    (&raw const pending).cast(),
+                    size_of::<u32>(),
+                    u32::MAX,
+                );
+            }
         }
     }
+}
+
+fn first_done(done: &std::sync::atomic::AtomicU32) {
+    done.store(1, std::sync::atomic::Ordering::Release);
+    // SAFETY: the producer still owns the word while waking its one waiter.
+    unsafe { windows_sys::Win32::System::Threading::WakeByAddressSingle(done.as_ptr().cast()) };
 }
 
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
@@ -755,14 +770,13 @@ impl AskedFirst {
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        told.1.notify_all();
+        first_done(&told);
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -2149,6 +2163,12 @@ impl Guards {
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
     /// first).
     fn alias(&mut self, block: usize) {
+        // Both books are changed only under the guards' lock. An existing
+        // entry already published its atomic bit, so repeated refreshes
+        // need neither another atomic write nor another tree insertion.
+        if self.aliased.contains(block) {
+            return;
+        }
         ALIASED.set(block);
         self.aliased.insert(block);
     }
@@ -2546,6 +2566,18 @@ fn guard_batch() -> bool {
 /// Nothing is seen later than before: each range is guarded as [`guard`] guards it, with the range
 /// held ([`Askings`]) until its pages are noted and published, as [`writes`] holds it.
 pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    guard_ranges(ranges, true);
+}
+
+/// Guard known views while the early kernel asking is still running.
+/// Its answer may not yet replace the previous submission's answer, so
+/// do not use that answer to exclude ranges. The guards' own books still
+/// restrict this to views, and Askings keeps overlapping queries ordered.
+pub(crate) fn guard_beside_asking(ranges: &[(usize, usize)]) {
+    guard_ranges(ranges, false);
+}
+
+fn guard_ranges(ranges: &[(usize, usize)], use_answer: bool) {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !guard_batch() || !light() || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
         return;
@@ -2555,7 +2587,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
-    {
+    if use_answer {
         // What the kernel answered stands in the journal.
         let j = journal();
         pieces.retain(|&(first, last)| !j.ahead_contains(first, last));
@@ -3552,7 +3584,7 @@ fn soft_block(block: usize) -> bool {
 /// Since the start: blocks of views in the runtime's books alone guarded
 /// there ([`protect_here`]), and such blocks guarded there as another view
 /// of a page that is guarded ([`protect_alias`]).
-static SOFT_GUARDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static SOFT_GUARDS: [crate::metrics::Counter; 2] = [const { crate::metrics::Counter::new(0) }; 2];
 
 /// [`SOFT_GUARDS`], for the runtime's line about its views.
 pub fn soft_view_guards() -> [u64; 2] {
@@ -4230,6 +4262,82 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn first_completion_publishes_before_and_during_wait() {
+        use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+        for early in [true, false] {
+            for round in 1..=32 {
+                let done = Arc::new(AtomicU32::new(0));
+                let value = Arc::new(AtomicU32::new(0));
+                if early {
+                    value.store(round, Ordering::Relaxed);
+                    first_done(&done);
+                }
+                let (waiting, read) = (done.clone(), value.clone());
+                // Waiting on another thread is supported, with no
+                // dependency on the thread that created AskedFirst.
+                let waiter = std::thread::spawn(move || {
+                    AskedFirst(waiting).wait();
+                    assert_eq!(read.load(Ordering::Relaxed), round);
+                });
+                if !early {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    value.store(round, Ordering::Relaxed);
+                    first_done(&done);
+                }
+                waiter.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn view_guards_and_early_kernel_answers_publish_both_writes() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        // SAFETY: fresh memory owned by this test, released below.
+        let (section, view, private) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (4 * PAGE) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * PAGE);
+            let private = VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+            (section, view, private)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        assert_ne!(private, 0);
+        assert!(writes(at, at + 4 * PAGE, true).is_some());
+        for round in 1..=32u8 {
+            ask_once_end();
+            let before = ASKED.load(std::sync::atomic::Ordering::Acquire);
+            // Keep each range's first block guarded, as guard_ahead uses
+            // it to recognize a known view without querying Windows.
+            for block in [1, 3] {
+                writing(at + block * PAGE, 1);
+                // SAFETY: writing opened this test's committed view.
+                unsafe { ((at + block * PAGE) as *mut u8).write_volatile(round) };
+            }
+            // SAFETY: this test's committed write-watched allocation.
+            unsafe { ((private + PAGE) as *mut u8).write_volatile(round) };
+            let first = ask_first(vec![(private, private + 4 * PAGE)]);
+            guard_beside_asking(&[(at, at + 2 * PAGE), (at + 2 * PAGE, at + 4 * PAGE)]);
+            first.wait();
+            let j = journal();
+            for page in [at / PAGE + 1, at / PAGE + 3, private / PAGE + 1] {
+                assert!(j.written.get(&page).is_some_and(|&written| written > before), "page {page}: round {round}");
+            }
+            drop(j);
+            assert!(published(at, at + 4 * PAGE));
+        }
+        ask_once_end();
+        title_memory_unmapping(at, 4 * PAGE);
+        // SAFETY: this test's allocations and handle, with no asking left.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+            VirtualFree(private as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// An asking begun on the thread kept for it is made when it has been

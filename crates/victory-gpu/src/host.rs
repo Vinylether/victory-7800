@@ -905,11 +905,11 @@ fn card_clock_line(frames: f64, ms: f64) {
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
 /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
-pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
+pub(crate) static PREPARING: [crate::metrics::Counter; 4] = [
+    crate::metrics::Counter::new(0),
+    crate::metrics::Counter::new(0),
+    crate::metrics::Counter::new(0),
+    crate::metrics::Counter::new(0),
 ];
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
@@ -7006,12 +7006,25 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            // The early asking already gathered the title lists. Only a
+            // newly prepended card-steps list can add refresh ranges here.
+            if asked_first.is_none() || own.is_some() {
+                batch.copy_spans(runs);
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            // The early kernel asking and view protection use separate
+            // memory trackers. Prepare the known views while it runs;
+            // both finish before any refresh consumes either answer.
+            static GUARD_BESIDE: OnceLock<bool> = OnceLock::new();
+            let guarded_beside = asked_first.is_some()
+                && *GUARD_BESIDE.get_or_init(|| crate::switch::on("VICTORY_GUARD_BESIDE"));
+            if guarded_beside {
+                crate::watch::guard_beside_asking(&guarded_refreshes(runs));
+            }
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -7032,7 +7045,9 @@ impl Host {
             }
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
-            crate::watch::guard_ahead(&guarded_refreshes(runs));
+            if !guarded_beside {
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9284,7 +9299,7 @@ impl std::hash::Hasher for AddressHash {
 /// end, the wait for the heaps' records. In every build: some forty clock
 /// reads a submission, for the frame line's split of the submitting thread
 /// ([`submit_split_line`]).
-static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SPLIT: [crate::metrics::Counter; 16] = [const { crate::metrics::Counter::new(0) }; 16];
 
 /// Diagnostics, since the last frame-rate line, of the refreshes done in front of a submission's
 /// steps ([`Batch::refresh_front`]): the bytes of the one span each copy is refreshed over (its
@@ -9299,11 +9314,11 @@ static GAPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 /// it ([`Host::send_published`]), apart from the submitting thread's: what
 /// goes up to copies in the card's memory recorded (4), the wait for the
 /// heaps' records with the slots after it (15), the lists sent (5).
-static SEND_SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static SEND_SPLIT: [crate::metrics::Counter; 16] = [const { crate::metrics::Counter::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
 /// those known to copy nothing, and those done on several threads.
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FLUSHES: [crate::metrics::Counter; 4] = [const { crate::metrics::Counter::new(0) }; 4];
 
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
@@ -9359,7 +9374,7 @@ fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
 }
 
 /// Counts into [`SPLIT`], or [`SEND_SPLIT`].
-struct Split(std::cell::Cell<crate::metrics::Stamp>, &'static [std::sync::atomic::AtomicU64; 16]);
+struct Split(std::cell::Cell<crate::metrics::Stamp>, &'static [crate::metrics::Counter; 16]);
 
 impl Split {
     fn begin() -> Split {
@@ -9878,6 +9893,12 @@ impl Batch {
                 let Step::Refresh(shadow, address, len) = step else {
                     continue;
                 };
+                // Shared title memory has no host copy to refresh. Keep
+                // its original step (resource lifetime and read ordering),
+                // but omit the submission's copy-only bookkeeping.
+                if shadow.in_place() {
+                    continue;
+                }
                 let (from, to) = (*address, *address + *len);
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 let at = if last.0 == key && key != 0 {
@@ -9907,6 +9928,9 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if shadow.in_place() {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {

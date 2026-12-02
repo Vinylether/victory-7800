@@ -6,12 +6,14 @@
 
 仓库只含源码、可移植配置和测量工具。游戏文件、存档、缓存、截图、第三方 SDK DLL 和个人远程配置均在仓库外。
 
+最新发布版本的步行短测平均输出 **49.27 fps**，原生 **24.97 fps**，最低连续 5 秒输出 **41.2 fps**；此前安装版本短测为 41.06 fps。仍未达到 60 fps，短测差值不代表所有场景的固定提升。
+
 ## 构建和启动
 
 需要 Windows x64、Rust（见 rust-toolchain.toml）、Visual Studio C++ Build Tools 和 Windows SDK。
 
 ```powershell
-cargo build --release --locked -p victory --features stack-profile
+cargo build --release --locked -p victory
 cargo xtask policy
 .\scripts\play-w7800.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Config 'D:\VIctoryData\victory.toml' -FidelityFxDir 'D:\FidelityFX\bin'
 ```
@@ -22,6 +24,8 @@ cargo xtask policy
 
 启动脚本使用 [固定画质配置](profiles/w7800-native1080.json)，退出后恢复环境变量。32 vCPU 的测试 VM 可加 `-AffinityMask 4294967295`，默认不假定其他机器有相同 CPU 数量。
 
+W7800 配置启用 `VICTORY_PORT_CONSTANTS=1`，通过独立映射让 GPU 直接访问约 185MB 常量图形堆，减少上传、回读和常量填充；保留原生画质及动态描述符修复。刷新任务采用自适应分组，完成通知减少锁操作，关闭统计时跳过纯统计原子写入。`VICTORY_GUARD_BESIDE` 的并行保护实验没有进一步提高本轮帧率，正常配置保持关闭。
+
 ## 验证和回退
 
 - [优化和测量结果](docs/w7800-validation.md)
@@ -30,5 +34,7 @@ cargo xtask policy
 - [资源政策](docs/asset-policy.md)、[第三方声明](THIRD_PARTY_NOTICES.md)、[GPLv3](LICENSE)
 
 回退时关闭本版本，恢复备份的程序和启动配置，保留存档。只回退拷贝/缓存优化时，可在自己的配置副本中把 VICTORY_SAFE_COPY_VECTOR、VICTORY_SHAPE_CACHE 改为 0；VICTORY_GPU_TIMINGS=1 恢复统计。不要回退已确认的动态描述符修复来换取帧率。
+
+仅关闭常量共享内存可设 `VICTORY_PORT_CONSTANTS=0`。此路径减少了 CPU 搬运，但 GPU 会通过 PCIe 读取这些页；其他显卡不保证更快。短测不能证明长时间游玩的稳定性，性能记录仍明确区分输出与原生帧率。
 
 [上游原始说明](docs/upstream-foxhound.md)中的 NVIDIA 下载和性能描述属于上游版本，不是本分支的测试结果。

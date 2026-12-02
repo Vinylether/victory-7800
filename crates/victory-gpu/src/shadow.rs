@@ -357,7 +357,7 @@ fn carded(shadow: &Arc<Shadow>) {
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
-pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub(crate) static CARD_STATS: [crate::metrics::Counter; 7] = [const { crate::metrics::Counter::new(0) }; 7];
 
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
@@ -2068,7 +2068,7 @@ fn wide(mut jobs: Vec<Job>) {
     // takes what nobody took.
     let count = jobs.len();
     let wake = count.min(wide_threads());
-    let left = Arc::new((AtomicUsize::new(count), Mutex::new(()), std::sync::Condvar::new()));
+    let left = Arc::new((AtomicUsize::new(count), std::thread::current()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -2076,12 +2076,10 @@ fn wide(mut jobs: Vec<Job>) {
             queue.push_back(Box::new(move || {
                 job();
                 // Publish all job writes through the completion counter.
-                // Only the last worker needs the sleep/wake mutex. Taking
-                // it before notification pairs with the waiter's check,
-                // so a completion between checking and sleeping is safe.
+                // Unpark retains a token if this thread is still working,
+                // avoiding a completion mutex and a lost wake before park.
                 if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let _sleep = left.1.lock().unwrap_or_else(|e| e.into_inner());
-                    left.2.notify_all();
+                    left.1.unpark();
                 }
             }));
         }
@@ -2107,9 +2105,10 @@ fn wide(mut jobs: Vec<Job>) {
     if left.0.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut sleep = left.1.lock().unwrap_or_else(|e| e.into_inner());
     while left.0.load(Ordering::Acquire) != 0 {
-        sleep = left.2.wait(sleep).unwrap_or_else(|e| e.into_inner());
+        // A token from other work or a spurious wake does not complete
+        // this batch; the acquire load is always the completion check.
+        std::thread::park();
     }
 }
 
@@ -2144,7 +2143,9 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 }
 
 /// Calls `first` on `0..first_n` (one item per claim) and `second` on
-/// `0..second_n` in slices of `chunk`, across the kept threads and this one.
+/// `0..second_n` in slices no larger than `chunk`, across the kept threads
+/// and this one. Small batches are split enough to use the available
+/// threads; spare claims let a free thread help with uneven refresh costs.
 pub(crate) fn wide_chunks(
     first_n: usize,
     first: impl Fn(usize) + Send + Sync + 'static,
@@ -2152,7 +2153,8 @@ pub(crate) fn wide_chunks(
     chunk: usize,
     second: impl Fn(usize, usize) + Send + Sync + 'static,
 ) {
-    let chunk = chunk.max(1);
+    let capacity = wide_threads() + 1;
+    let chunk = second_n.div_ceil(4 * capacity).max(1).min(chunk.max(1));
     let jobs_needed = first_n + second_n.div_ceil(chunk);
     if jobs_needed == 0 {
         return;
@@ -2161,7 +2163,7 @@ pub(crate) fn wide_chunks(
     let next_second = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let first = Arc::new(first);
     let second = Arc::new(second);
-    let threads = (wide_threads() + 1).min(jobs_needed);
+    let threads = capacity.min(jobs_needed);
     let jobs = (0..threads)
         .map(|_| {
             let (next_first, next_second) = (next_first.clone(), next_second.clone());
@@ -2348,7 +2350,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
 /// windows outside buffers and in title buffers' copies; bytes compared in
 /// windows, in buffers' copies, and of those in copies of 1 MiB or more;
 /// ranges compared in windows and in buffers' copies.
-static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static BACK_CLASS: [crate::metrics::Counter; 7] = [const { crate::metrics::Counter::new(0) }; 7];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
@@ -2482,6 +2484,23 @@ mod wide_tests {
     }
 
     #[test]
+    fn an_unrelated_unpark_does_not_complete_a_batch() {
+        let meeting = Arc::new(std::sync::Barrier::new(2));
+        let published = Arc::new(AtomicUsize::new(0));
+        let (helper, value) = (meeting.clone(), published.clone());
+        std::thread::current().unpark();
+        wide(vec![
+            Box::new(move || {
+                helper.wait();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                value.store(42, Ordering::Relaxed);
+            }),
+            Box::new(move || { meeting.wait(); }),
+        ]);
+        assert_eq!(published.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
     fn overlapping_batches_publish_every_job_before_returning() {
         std::thread::scope(|threads| {
             for producer in 0..8 {
@@ -2498,6 +2517,35 @@ mod wide_tests {
                         }).collect();
                         wide(jobs);
                         assert!(done.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+                    }
+                });
+            }
+        });
+    }
+
+    /// Mixed texture/copy batches cover every item once, including tails
+    /// and overlapping callers, and medium batches are not one large job.
+    #[test]
+    fn adaptive_chunks_cover_each_item_and_release_small_batches() {
+        std::thread::scope(|callers| {
+            for first_n in [0usize, 1, 7, 40] {
+                callers.spawn(move || {
+                    for second_n in [0usize, 1, 2, 31, 32, 33, 60, 257, 1025] {
+                        let first = Arc::new((0..first_n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                        let second = Arc::new((0..second_n).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+                        let largest = Arc::new(AtomicUsize::new(0));
+                        let (a, b, size) = (first.clone(), second.clone(), largest.clone());
+                        super::wide_chunks(first_n, move |i| { a[i].fetch_add(1, Ordering::Relaxed); },
+                            second_n, 32, move |from, to| {
+                                assert!(from < to && to <= second_n && to - from <= 32);
+                                size.fetch_max(to - from, Ordering::Relaxed);
+                                if from % 3 == 0 { std::thread::yield_now(); }
+                                for item in &b[from..to] { item.fetch_add(1, Ordering::Relaxed); }
+                            });
+                        assert!(first.iter().chain(second.iter()).all(|n| n.load(Ordering::Relaxed) == 1));
+                        if (2..=60).contains(&second_n) {
+                            assert!(largest.load(Ordering::Relaxed) < second_n.min(32));
+                        }
                     }
                 });
             }
@@ -2638,7 +2686,7 @@ fn back_piece(
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
 /// compared, changed runs put in, and their bytes.
-static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MERGED: [crate::metrics::Counter; 3] = [const { crate::metrics::Counter::new(0) }; 3];
 
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2716,7 +2764,7 @@ fn land_echo() -> bool {
 
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
-pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static ECHO: [crate::metrics::Counter; 2] = [const { crate::metrics::Counter::new(0) }; 2];
 
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
@@ -2909,7 +2957,7 @@ fn send_changed() -> bool {
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
-static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SEND: [crate::metrics::Counter; 4] = [const { crate::metrics::Counter::new(0) }; 4];
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
@@ -2928,7 +2976,7 @@ pub(crate) fn exact_back() -> bool {
 /// Since the last frame-rate line: pieces put back by [`put_changed`], the
 /// writes they took, the bytes written, and the pieces whose runs were
 /// joined over bytes that had not changed.
-pub(crate) static PUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) static PUT: [crate::metrics::Counter; 4] = [const { crate::metrics::Counter::new(0) }; 4];
 
 /// The dwords (of title memory from `at` on) where `merged` differs from
 /// `title`, as (offset, bytes) in order, joined where at most `gap` bytes

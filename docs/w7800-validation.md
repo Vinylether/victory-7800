@@ -4,7 +4,7 @@ The current target is 60 displayed fps while walking, including FSR frame genera
 
 ## Walking optimization, December 1, 2026
 
-All trials keep native 1920x1080, Series X, grass 1.25, LOD 1.5, texture updates 12, PC FSR 3.1.6 and the accepted AMD descriptor fix. Each starts from a separate copy of the same save and walks forward/backward with camera sweeps for 60 seconds. DXGI desktop duplication measures actual desktop updates; title FPS is not multiplied by two. The reported window is seconds 30 through 63, excluding the initial optional 20-second stack sample. No accumulated desktop frames were missed in the recorded windows. Small single-run differences are not proof of a speedup.
+All trials keep native 1920x1080, Series X, grass 1.25, LOD 1.5, texture updates 12, PC FSR 3.1.6 and the accepted AMD descriptor fix. Each starts from a separate copy of the same save and walks forward/backward with camera sweeps for 60 seconds. DXGI desktop duplication measures actual desktop updates; title FPS is not multiplied by two. The reported window is seconds 30 through 63, excluding the initial optional 20-second stack sample. Small single-run differences are not proof of a speedup. The first shared-constant-memory trial missed two accumulated desktop frames; its reported rate counts only observed updates. Other completed trials in the table missed none.
 
 | Trial | Display average | Lowest 5-second average | Native average | Decision |
 | --- | ---: | ---: | ---: | --- |
@@ -15,12 +15,26 @@ All trials keep native 1920x1080, Series X, grass 1.25, LOD 1.5, texture updates
 | Bitmap batching, hot-page interval disabled | 31.30 | 27.0 | 15.84 | Rejected; retain 50 ms |
 | Atomic pool, eight refresh workers, no early wake | 41.06 | 38.2 | 20.60 | Small single-run difference; below target |
 | Atomic pool, 128-byte copy loop, 12 translation workers | 39.00 | 28.4 | 19.32 | Rejected; restore original copy loop and 8 translation workers |
+| Optional GPU counters disabled | 40.36 | 37.0 | 20.16 | No clear FPS gain alone |
+| Adaptive refresh chunks | 42.42 | 38.0 | 21.13 | Small single-run difference |
+| Unpark completion with 60 Hz title clock override | 41.94 | 37.2 | 20.95 | Clock override removed |
+| Shared constant heap, address-based query completion | 48.82 | 43.2 | 24.40 | Larger improvement; below target |
+| Shared heap, copy bookkeeping, guards beside kernel query | 46.55 | 39.8 | 23.06 | Guard-overlap switch disabled |
+| Final release, shared heap, copy bookkeeping, guard overlap off | 49.27 | 41.2 | 24.97 | Selected; still below 60 fps |
 
-The selected configuration uses the atomic-pool build, eight translation workers and the default eight refresh workers, a 50 ms hot-page interval, 8 joined parts / 48 lists, and `VICTORY_PASSES_HOT=0`. The 41.06 fps result is a short trial, not a sustained guarantee or an established percentage improvement over 40.36 fps. Its lowest one-second bucket was 35 fps.
+The selected configuration keeps eight translation workers and the default eight refresh workers, a 50 ms hot-page interval, 8 joined parts / 48 lists, and `VICTORY_PASSES_HOT=0`. It additionally enables `VICTORY_PORT_CONSTANTS=1`, with `VICTORY_GUARD_BESIDE=0`. Short trials are not a sustained guarantee or a controlled estimate of each change's contribution.
+
+The selected release executable has SHA-256 `1414d24bd404ee70c057c84e4f6483f0851594ce555572355da69e869cce1bd5`. Its final trial uses no stack profiling and no screenshots during motion. All 64 title samples were recorded; the lowest one-second desktop bucket was 37 fps, with no missed accumulated frames. The observed average is about 20% above the earlier 41.06 fps installed trial, but scene and timing variation prevent treating that as a guaranteed gain. Neither average nor low-frame-rate behavior reaches the requested 60 fps.
 
 Source changes for this work replace repeated physical-page tree lookups with an ordered range scan, publish protection bits one word at a time, and update wholly lazy protection spans as ranges. The landing/descriptor pool claims jobs with an atomic counter instead of a mutex for each job, retaining the mutex for batch publication, participant lifetime and completion. The wider copy-loop experiment was removed along with the 12-worker setting.
 
 Twelve targeted correctness tests passed for the retained changes: alias lookup equivalence, bitmap and lazy-view boundaries, concurrent guarded writes, pool exactly-once execution, completion before borrowed callbacks expire (including panics), and memory landing/merge behavior. The release build and asset policy check passed. These tests establish those properties, not the 60 fps performance target.
+
+The next changes skip audited observational atomic writes when GPU telemetry is disabled; all arguments, including actual copy work being counted, are still evaluated. Refresh chunks are bounded by the caller's maximum but divided further when needed to keep helpers occupied. Completion uses a retained unpark token or Windows address waiting, always checking the completion counter with acquire ordering. Already published alias bits need no repeated atomic write. Shared-memory refresh steps remain in command lists for resource lifetime and dependency tracking; only copy-specific batch bookkeeping is omitted. An early span collection is reused when no new card-steps list was prepended.
+
+The existing constant-memory port opened one 185 MB heap through an independent section view on this W7800. A small image comparison showed no obvious corruption; configured quality was unchanged. The upstream warning still applies: GPU reads cross PCIe, and this path assumes submission-time CPU reads are CPU-authored constants rather than unfinished GPU writes. This short walking sample does not establish correctness or speed across the whole game. The same switch previously slowed an upstream NVIDIA test.
+
+Checks for this round passed: the optional-counter test in separate enabled/disabled processes; 8 landing tests; 7 refresh-worker tests; 39 memory-watch tests, including concurrent view protection and kernel-query publication; and 5 batch tests. The release build and diagnostics build check passed. A standalone address-wait trial was excluded because desktop events ended at 15.5 seconds and title samples stopped at 15 seconds. Later walking measurements omit screenshots during motion. The failed overlap experiment remains available behind an off-by-default switch, with no FPS benefit claimed.
 
 ## Earlier driving work
 
