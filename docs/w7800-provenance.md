@@ -1,6 +1,6 @@
 # Source and attribution
 
-The base is a source snapshot of [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound), commit `297f58aee64f5141e6601909702ffeaf264565fc`. The downloaded archive's SHA-256 is `3e9a464200dfdfb9ec280539a9d9f80e1537cbc18b4e699fbadaa382e77a4e20`. The original local checkout used SHA-256 Git objects, so upstream's SHA-1 history was not fetched into it. The initial commit records the snapshot, followed by local changes. Publishing uses a SHA-1 checkout converted through Git fast-export/fast-import for GitHub compatibility. Original licenses and third-party notices remain in place.
+The base is a source snapshot of [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound), commit `297f58aee64f5141e6601909702ffeaf264565fc`. The downloaded archive's SHA-256 is `3e9a464200dfdfb9ec280539a9d9f80e1537cbc18b4e699fbadaa382e77a4e20`. This checkout uses SHA-256 Git objects; upstream uses SHA-1, so its history was not fetched into this repository. The initial commit records the snapshot, followed by local changes. Original licenses and third-party notices remain in place.
 
 Local work includes optional telemetry clocks, vector copies of guarded memory, a cache of immutable descriptor shapes, FSR initialization ordering, native 1080p output with the Series X preset, exact FSR provider selection, and on-demand stack sampling. Experimental switches are not evidence of a measured performance improvement.
 
