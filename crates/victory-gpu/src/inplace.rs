@@ -390,6 +390,10 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// in very many views (`crate::watch::MANY_VIEWS`).
 pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
     let v = views();
+    shown_elsewhere_in(&v, start, end)
+}
+
+fn shown_elsewhere_in(v: &Views, start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
     let mut out = Vec::new();
     if start >= end || v.pages_twice == 0 {
         return out;
@@ -397,10 +401,14 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
         let from = start.max(base) & !(K64 - 1);
-        for page in (from..end.min(base + bytes)).step_by(K64) {
-            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
-                continue;
-            };
+        let first_offset = offset + (from - base) as u64;
+        let last_offset = offset + (end.min(base + bytes) - base) as u64;
+        // The physical pages of this view form an ordered span. One tree
+        // seek followed by iteration replaces a lookup for each 64 KiB
+        // page while the view registry (and often the guards) is locked.
+        for (&(_, physical), shown) in v.pages.range((section, first_offset)..(section, last_offset)) {
+            if !(physical - first_offset).is_multiple_of(K64 as u64) { continue; }
+            let page = base + (physical - offset) as usize;
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
                 out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
             }
@@ -1312,6 +1320,41 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn range_alias_scan_matches_page_lookup() {
+        let mut v = Views {
+            views: [(10 * K64, (3 * K64, 1, 0)),
+                    (20 * K64, (2 * K64, 2, (4 * K64) as u64)),
+                    (30 * K64, (3 * K64, 1, 0))].into(),
+            pages: [((1, 0), vec![10 * K64, 30 * K64]),
+                    ((1, K64 as u64), vec![11 * K64]),
+                    ((1, (2 * K64) as u64), (0..65).map(|i| (50 + i) * K64).collect()),
+                    ((2, (4 * K64) as u64), vec![20 * K64, 40 * K64]),
+                    ((2, (5 * K64) as u64), vec![21 * K64, 41 * K64])].into(),
+            pages_twice: 4, sections: Vec::new(), whole: Vec::new(),
+        };
+        // An entry outside the view's page grid must not become an alias.
+        v.pages.insert((1, 7), vec![10 * K64 + 7, 30 * K64 + 7]);
+        for start in (0..34 * K64).step_by(K64 / 2) {
+            for len in [0, 1, K64 / 2, 3 * K64, 25 * K64] {
+                let end = start + len;
+                let mut expected = Vec::new();
+                if start < end {
+                    for (&base, &(bytes, section, offset)) in &v.views {
+                        let from = start.max(base) & !(K64 - 1);
+                        for page in (from..end.min(base + bytes)).step_by(K64) {
+                            if let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64))
+                                && (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+                                expected.push((page, shown.iter().copied().filter(|&p| p != page).collect()));
+                            }
+                        }
+                    }
+                }
+                assert_eq!(shown_elsewhere_in(&v, start, end), expected, "{start}..{end}");
+            }
+        }
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

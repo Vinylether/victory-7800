@@ -1206,14 +1206,31 @@ impl Bits {
         self.swap_on(block);
     }
 
+    /// Publish a contiguous range before changing its protection, with
+    /// the same ordering as `set` and one atomic operation per bitmap word.
+    fn set_all(&self, first: usize, last: usize) {
+        let last = last.min(Bits::PIECES * Bits::WORDS * 64);
+        if first >= last { return; }
+        for word in first / 64..last.div_ceil(64) {
+            if let Some(piece) = self.ensure_piece(word) {
+                piece[word % Bits::WORDS].fetch_or(in_word(word * 64, first, last), std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
     /// Sets it; whether it was set already (so too of a block outside the
     /// address space, which has no bit).
     fn swap_on(&self, block: usize) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
-        let Some(place) = self.0.get(word / Bits::WORDS) else {
-            return true;
-        };
+        let bit = 1 << (block % 64);
+        self.ensure_piece(word).is_none_or(|piece| {
+            piece[word % Bits::WORDS].fetch_or(bit, std::sync::atomic::Ordering::SeqCst) & bit != 0
+        })
+    }
+
+    fn ensure_piece(&self, word: usize) -> Option<&BitsPiece> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let place = self.0.get(word / Bits::WORDS)?;
         if place.load(Acquire).is_null() {
             let piece: Box<BitsPiece> = Box::new([const { std::sync::atomic::AtomicU64::new(0) }; Bits::WORDS]);
             let piece = Box::into_raw(piece);
@@ -1222,8 +1239,7 @@ impl Bits {
                 drop(unsafe { Box::from_raw(piece) });
             }
         }
-        let bit = 1 << (block % 64);
-        self.piece(word).is_none_or(|piece| piece[word % Bits::WORDS].fetch_or(bit, SeqCst) & bit != 0)
+        self.piece(word)
     }
 
     /// Sixty-four of them.
@@ -2782,21 +2798,33 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         g.clean.insert_all(from..to);
     };
     // Ahead of the protection (`PROTECTED`).
-    (from..to).for_each(|block| PROTECTED.set(block));
+    PROTECTED.set_all(from, to);
     // Views in the runtime's books alone ([`use_soft_views`]) are guarded
     // there: the host has a placeholder at their addresses, would refuse,
     // and the block would count as not there. Nothing writes through one
     // before a fault makes it real, which opens it
     // ([`title_memory_made_real`]).
     let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
-    let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    if soft.as_slice() == [(from * BLOCK, (to - from) * BLOCK)] {
+        // A whole lazy span needs no per-block work or host protection.
+        // The published bits precede both range updates, as above.
+        note(g, from, to);
+        SOFT_GUARDS[0].fetch_add((to - from) as u64, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     if soft.is_empty() && set(from, to) {
         note(g, from, to);
         return;
     }
     let mut uncommitted_until = from;
+    let mut next_soft = 0;
     for block in from..to {
-        if in_books(block) {
+        // `soft_runs` returns disjoint runs in address order. Both scans
+        // move forward; do not rescan all runs for each protected block.
+        while next_soft < soft.len() && soft[next_soft].0 + soft[next_soft].1 <= block * BLOCK {
+            next_soft += 1;
+        }
+        if soft.get(next_soft).is_some_and(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n) {
             note(g, block, block + 1);
             SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
@@ -5884,9 +5912,9 @@ mod many_askers_tests {
         }
         assert!(BITS.all(0, 2) && BITS.all(63, 66) && BITS.all(127, 129) && BITS.all(65535, 65538));
         assert!(!BITS.all(0, 3) && !BITS.all(62, 64) && !BITS.all(65534, 65536) && !BITS.all(5, 5));
-        for b in 300..700 {
-            BITS.set(b);
-        }
+        BITS.set_all(300, 700);
+        BITS.set_all(700, 700);
+        BITS.set_all(1 << 31, usize::MAX);
         assert!(BITS.all(300, 700) && !BITS.all(299, 700) && !BITS.all(300, 701));
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
@@ -5898,6 +5926,10 @@ mod many_askers_tests {
         assert!(!BITS.any(65535, 65536) && BITS.all(65536, 65538));
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
+        BITS.set_all(65530, 65545);
+        assert!(BITS.all(65530, 65545));
+        assert!(!BITS.any(65529, 65530) && !BITS.any(65545, 65546));
+        BITS.clear_all(65530, 65545);
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
     }
 }

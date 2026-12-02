@@ -66,6 +66,27 @@ fn the_pool_calls_every_number_once() {
     }
 }
 
+/// A panic cannot let a callback outlive the stack state borrowed by a batch.
+#[test]
+fn a_panicking_batch_waits_for_borrowed_work_to_finish() {
+    let pool = Pool::new("victory-land", 2);
+    let together = std::sync::Barrier::new(2);
+    let finished = AtomicBool::new(false);
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.each(2, &|i| {
+            together.wait();
+            if i == 0 { panic!("expected batch failure"); }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            finished.store(true, Ordering::Relaxed);
+        });
+    }));
+    assert!(ran.is_err());
+    assert!(finished.load(Ordering::Relaxed), "a borrowed callback outlived each");
+    let again = AtomicUsize::new(0);
+    pool.each(100, &|_| { again.fetch_add(1, Ordering::Relaxed); });
+    assert_eq!(again.load(Ordering::Relaxed), 100);
+}
+
 /// A job that panics is told to the caller, and the pool goes on.
 #[test]
 fn a_panicking_job_reaches_the_caller() {
