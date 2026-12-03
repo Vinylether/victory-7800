@@ -160,6 +160,25 @@ Reducing only the refresh pool from eight helpers to two on the installed stable
 
 After these completed measurements and the first normal-game resumption, the host unexpectedly rebooted. No host reboot was requested by this round; the cause is unknown. The VM restarted, and its guest agent and console login were recovered. The original normal game window was restored with 1920x1080 at 120 Hz; Hyper-V remained Off and VBS status remained 0. The 32-vCPU host mapping was rechecked, and all nine user-save files again matched the protected backup. Recovery sent no benchmark input to the normal game and did not constitute a new FPS measurement.
 
+## Memory access, readback allocation and descriptor ownership trials
+
+The installed release was measured again after the host recovery, with enhanced native 1920x1080 quality, Series X, grass 1.25, LOD 1.5, texture updates 12, FSR 3.1.6 frame generation, PORT_CONSTANTS=0 and Hyper-V/VBS off. All four runs used separate copies of the same benchmark save, 1080p/120 Hz, no screenshots or stack sampling, all 64 title samples, and no missed accumulated desktop frames. Results use the same 30..63-second motion window. The post-reboot baseline is close to the earlier 55.30 displayed / 27.70 native result; it does not reach 60 fps.
+
+| Trial | Display average | Native average | Lowest 5-second average | Lowest 1-second bucket |
+| --- | ---: | ---: | ---: | ---: |
+| Installed stable release after reboot | 54.36 | 27.30 | 48.8 | 47 |
+| Streaming loads for copies of at least 4 KiB | 44.61 | 21.74 | 38.8 | 34 |
+| Recycle texture readback buffers after list reset | 48.94 | 24.35 | 41.6 | 40 |
+| Share cached descriptor resource references | 41.48 | 20.57 | 37.6 | 27 |
+
+A small standalone benchmark on the guest showed that aligned VMOVNTDQA loads with fences can read private PAGE_WRITECOMBINE memory far faster than ordinary vector loads (roughly 6-8 GB/s versus 0.27 GB/s for large scattered blocks). Small ordinary write-back copies were slower. This does not describe the game's mix of mappings: title XMem allocations already strip the write-combine protection bit. The game candidate selected streaming loads only for nonoverlapping copies of at least 4 KiB, aligned the source without crossing the requested range, retained fault recovery and fenced both success and failure exits. Ten safe-copy tests passed, with the existing measurement test ignored. Its gameplay regression was rejected.
+
+The readback candidate kept a bounded pool (32 MiB and 128 entries) of exact-size buffers, returning them only at HostList::reset after all submissions and readbacks had completed. Landing a readback and dropping a recording elsewhere did not recycle it. Two tests passed for allocation invalidation, exclusive checkout, and bounded ownership. The candidate did not improve frame rate and was withdrawn.
+
+The descriptor candidate shared the COM reference already owned by a recording's cached view through Arc holders, retaining per-slot ownership and the existing retirement completion numbers and safety lag. Direct resource paths remained directly owned. Three retirement tests and 62 descriptor tests passed, including a new last-holder lifetime test. Its gameplay regression was rejected too. Release compilation, diagnostics checking, asset policy and diff checks passed for all three candidates. Source patches, build logs and results are archived outside the repository; none of these changes or settings was installed.
+
+A fresh additive snapshot of the user's latest saves was made and verified on both the workstation and VM (`user-progress-20261203-033015`). All nine active save files still matched it after the trials. The normal executable remains `e72532085b8b5f120295142d655262f68167e963dd467b4dd1d1a425d2192404`. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
