@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+pub(crate) mod chunk;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index

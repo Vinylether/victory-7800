@@ -566,6 +566,8 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Reserved slots not yet assigned to a table in this list.
+    dynamic_tail: crate::descriptor::chunk::Tail,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -599,6 +601,20 @@ impl Drop for State {
 }
 
 impl State {
+    fn dynamic_slots(&mut self, heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+        if let Some(first) = self.dynamic_tail.take(heap, host.id(), n) {
+            return Some(first);
+        }
+        let preferred = n.max(64);
+        let (first, reserved) = host.dynamic_chunk(n, preferred).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic_chunk(n, preferred)
+        })?;
+        self.dynamic.push((heap, host.id(), first, reserved));
+        self.dynamic_tail.set(heap, host.id(), first + n, reserved - n);
+        Some(first)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of a cutscene
@@ -607,6 +623,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.dynamic_tail.clear();
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -2379,13 +2396,9 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some(index) = self.dynamic_slots(key.0, &host, 1) else {
                 return false;
             };
-            self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
                 // SAFETY: a live buffer.
                 let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2455,13 +2468,9 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(1)
-            }) else {
+            let Some(index) = self.dynamic_slots(key.0, &host, 1) else {
                 return false;
             };
-            self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
                 Some((a, s)) => {
                     // SAFETY: a live buffer.
@@ -4774,18 +4783,13 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = self.dynamic_slots(std::ptr::from_ref(heap) as usize, &host, n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

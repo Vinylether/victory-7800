@@ -48,6 +48,32 @@ A borrowed-callback refresh pool was also tried. Its single short run showed lon
 
 A subsequent trial flattened alias snapshots and omitted shared-memory steps from copy-planning scratch lists. It passed 40 watch tests, one alias-equivalence test, and three span tests, but averaged 47.58 displayed fps (23.61 native), with a 40.4 fps minimum five-second average, all 64 title samples, and one missed accumulated desktop frame. It did not demonstrate improvement over the selected 49.27 fps release. Those changes were withdrawn from the main source and were not installed. The existing shared-constant-memory release remains the normal executable. Follow-up source retains only the empty-query and zero/single-job fast paths, without an FPS gain claim. The existing refresh-worker tests had passed with those fast paths; watch tests also passed after removing the nonempty-query experiments.
 
+## Current-binary profiling and retirement batching
+
+An optional direct-CBV path for 256-byte-aligned constants in the existing shared heap was tested and removed. The run averaged 48.12 displayed fps and 24.01 native fps, with a 44.0 fps minimum five-second average and no missed desktop frames. The direct path was confirmed active by its runtime log but did not demonstrate an average improvement.
+
+A new 12-second walking stack sample was taken from the current source with its matching PDB. Inline source locations confirm that submission waits now use Windows address waiting. The older shared-heap sample came from an earlier executable and must not be treated as the current implementation's source profile. The current sample still shows descriptor-table retirement and copying among the recording workers' costs.
+
+A trial combining retirement batching with synchronous write-watch queries averaged 46.73 displayed fps (23.17 native), with a 39.0 fps minimum five-second average and two missed desktop frames. The synchronous query setting was rejected; early asynchronous queries remain selected.
+
+A second retirement-batch trial restored asynchronous queries but averaged 40.52 displayed fps (20.26 native), with a 35.0 fps minimum five-second average and two missed desktop frames. The batch ownership change and its counter change were withdrawn rather than installed. Its lifecycle tests, release build and diagnostics check passed, but neither short trial demonstrated a performance improvement.
+
+## Descriptor recording overhead, December 3, 2026
+
+New trials target two costs seen on recording workers: shared dynamic-slot allocation and descriptor-copy calls. A list can reserve up to 64 consecutive slots at once, with unused slots owned by its existing completion ledger; allocation falls back to just the required contiguous space under pressure. Ordinary and raw-twin descriptor copies are grouped into disjoint destination regions, with adjacent ranges coalesced and source/destination order preserved. Raw-twin creation and resource retention stay intact.
+
+| Trial | Display average | Lowest 5-second average | Native average | Missed desktop frames |
+| --- | ---: | ---: | ---: | ---: |
+| Per-list reservations | 47.33 | 41.8 | 23.54 | 0 |
+| Reservations plus coalesced copies | 49.76 | 44.6 | 25.14 | 2 |
+| Coalesced copies, original allocator, reusable retirement scratch | 34.67 | 31.4 | 17.58 | 2 |
+
+The last combination was rejected; the short measurements cannot isolate which component caused its regression. An initial reservation-only launch failed before any window or 3D scene; a retry completed. None of these changes were installed in the normal game during those trials.
+
+An additional experiment used a tuple of the same three record words for list-view cache keys. This feeds three word writes to the existing hasher instead of hashing an array through twelve byte writes, keeping complete key equality and recording boundaries. A local synthetic 4,096-key lookup benchmark measured 8.93?9.05 ns for array keys and 2.84?2.87 ns for tuples. These numbers measure the lookup only, not gameplay FPS. That combined trial averaged 48.00 displayed fps (23.84 native), with a 45.0 fps minimum five-second average and no missed desktop frames. The key change was archived and removed from the selected source because it did not demonstrate a gameplay average improvement. A prior key trial on the rejected scratch-reuse combination was stopped before sampling.
+
+The selected build retains reservations and coalesced copies, with the original retirement queue and cache key. Nine targeted tests passed for reservation boundaries, allocation pressure, copy pairing and raw twins; release compilation, diagnostics checking and asset policy passed. Its 49.76 displayed fps result is only a small single-run average difference from the previous 49.27 fps release, with a higher minimum five-second average (44.6 versus 41.2). It is not evidence of sustained 60 fps or an isolated causal speedup. Normal save configuration is preserved.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.

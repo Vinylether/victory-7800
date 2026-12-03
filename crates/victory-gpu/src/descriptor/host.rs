@@ -2603,6 +2603,13 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        self.dynamic_chunk(n, n).map(|(first, _)| first)
+    }
+
+    /// Reserve at least `n` slots, optionally extending into the free slots
+    /// immediately following them. The owner releases the entire returned
+    /// range after its list completes, including any unused tail.
+    pub(crate) fn dynamic_chunk(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2639,10 +2646,15 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        // Finding the required range first preserves allocation under pressure:
+        // optional spare capacity must never cause a table to be refused.
+        let limit = (first + preferred.max(n as u32) as usize).min(end);
+        let extra = taken[first + n..limit].iter().take_while(|&&used| !used).count();
+        let reserved = n + extra;
+        taken[first..first + reserved].fill(true);
+        self.free.fetch_sub(reserved as u32, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + reserved) % end) as u32;
+        Some((self.count + first as u32, reserved as u32))
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3955,15 +3967,13 @@ impl HostHeap {
                 if let Some(written) = self.written.get(index as usize) {
                     written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                 }
-                batch.dsts.push(self.cpu(index));
-                batch.srcs.push(views.slot(made.at));
+                batch.copies.push(self.cpu(index), views.slot(made.at), self.step);
                 if made.twin && twins {
                     #[cfg(feature = "diagnostics")]
                     if let Some(written) = self.written.get((self.raw + index) as usize) {
                         written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                     }
-                    batch.dsts.push(self.cpu(self.raw + index));
-                    batch.srcs.push(views.slot(made.at + 1));
+                    batch.twins.push(self.cpu(self.raw + index), views.slot(made.at + 1), self.step);
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
@@ -4003,36 +4013,40 @@ impl HostHeap {
     /// Copies all queued [`ListViews`] descriptors and retires replaced slot
     /// resources accumulated in `batch`.
     pub(crate) fn flush_table_batch(&self, batch: &mut TableBatch) {
-        if !batch.dsts.is_empty() {
+        // Main slots and raw twins occupy disjoint regions. Grouping them
+        // lets a whole table use a few destination ranges instead of one
+        // driver range per descriptor, preserving each source/destination pair.
+        batch.copies.append(&mut batch.twins);
+        let copies = &mut batch.copies;
+        if !copies.dsts.is_empty() {
             if let Some(host) = host() {
-                if batch.dsts.len() == 1 {
+                if copies.dsts.len() == 1 && copies.srcs.len() == 1 {
                     // SAFETY: valid descriptor handles in our heaps.
                     unsafe {
                         host.device.CopyDescriptorsSimple(
-                            1,
-                            batch.dsts[0],
-                            batch.srcs[0],
+                            copies.dst_sizes[0],
+                            copies.dsts[0],
+                            copies.srcs[0],
                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                         );
                     }
                 } else {
-                    let count = batch.dsts.len() as u32;
-                    // SAFETY: `dsts` and `srcs` contain `count` single-descriptor ranges in our heaps.
+                    // SAFETY: both range lists describe the same number of
+                    // descriptors in our heaps, in matching copy order.
                     unsafe {
                         host.device.CopyDescriptors(
-                            count,
-                            batch.dsts.as_ptr(),
-                            None,
-                            count,
-                            batch.srcs.as_ptr(),
-                            None,
+                            copies.dsts.len() as u32,
+                            copies.dsts.as_ptr(),
+                            Some(copies.dst_sizes.as_ptr()),
+                            copies.srcs.len() as u32,
+                            copies.srcs.as_ptr(),
+                            Some(copies.src_sizes.as_ptr()),
                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                         );
                     }
                 }
             }
-            batch.dsts.clear();
-            batch.srcs.clear();
+            copies.clear();
         }
         if !batch.retired.is_empty() {
             crate::host::retire_resources(std::mem::take(&mut batch.retired));
@@ -7743,6 +7757,21 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_chunk_uses_available_tail_without_refusing_the_required_range() {
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let first = heap.dynamic(heap.dynamic - 7).unwrap();
+        let tail = first + heap.dynamic - 7;
+        assert_eq!(heap.dynamic_chunk(3, 64), Some((tail, 7)));
+        assert_eq!(heap.dynamic(1), None);
+        heap.release_many(heap.id(), &[(tail, 7)]);
+        assert_eq!(heap.dynamic(7), Some(tail));
+        heap.release_many(heap.id(), &[(first + 10, 3), (first + 20, 2)]);
+        assert_eq!(heap.dynamic_chunk(3, 64), Some((first + 10, 3)));
+        assert_eq!(heap.dynamic_chunk(2, 64), Some((first + 20, 2)));
+        assert_eq!(heap.dynamic(1), None);
+    }
+
+    #[test]
     fn dynamic_slots_are_given_back_only_to_the_heap_that_took_them() {
         let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
             return; // no host GPU
@@ -7857,16 +7886,84 @@ mod tests {
 /// retirements across a fresh descriptor table's slots ([`HostHeap::flush_table_batch`]).
 #[derive(Default)]
 pub(crate) struct TableBatch {
-    dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
-    srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    copies: DescriptorCopies,
+    twins: DescriptorCopies,
     retired: Vec<ID3D12Resource>,
+}
+
+#[derive(Default)]
+struct DescriptorCopies {
+    dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    dst_sizes: Vec<u32>,
+    srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    src_sizes: Vec<u32>,
+}
+
+impl DescriptorCopies {
+    fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE, step: u32) {
+        fn range(handles: &mut Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, sizes: &mut Vec<u32>, at: D3D12_CPU_DESCRIPTOR_HANDLE, step: u32) {
+            if let Some((last, size)) = handles.last().zip(sizes.last_mut())
+                && last.ptr + *size as usize * step as usize == at.ptr
+            {
+                *size += 1;
+            } else {
+                handles.push(at);
+                sizes.push(1);
+            }
+        }
+        range(&mut self.dsts, &mut self.dst_sizes, dst, step);
+        range(&mut self.srcs, &mut self.src_sizes, src, step);
+    }
+
+    fn append(&mut self, other: &mut Self) {
+        self.dsts.append(&mut other.dsts);
+        self.dst_sizes.append(&mut other.dst_sizes);
+        self.srcs.append(&mut other.srcs);
+        self.src_sizes.append(&mut other.src_sizes);
+    }
+
+    fn clear(&mut self) {
+        self.dsts.clear();
+        self.dst_sizes.clear();
+        self.srcs.clear();
+        self.src_sizes.clear();
+    }
+}
+
+#[cfg(test)]
+mod descriptor_copy_ranges_tests {
+    use super::*;
+
+    #[test]
+    fn coalescing_and_twin_grouping_preserve_every_copy_pair() {
+        let mut main = DescriptorCopies::default();
+        let mut twins = DescriptorCopies::default();
+        let pairs = [(1000, 2000), (1032, 2064), (1064, 2096), (1160, 2000), (1160, 2192)];
+        for &(dst, src) in &pairs {
+            main.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src }, 32);
+            twins.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst + 4096 }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src + 32 }, 32);
+        }
+        assert_eq!(main.dst_sizes, [3, 1, 1]);
+        assert_eq!(main.src_sizes, [1, 2, 1, 1]);
+        main.append(&mut twins);
+        assert!(twins.dsts.is_empty() && twins.srcs.is_empty());
+        assert!(twins.dst_sizes.is_empty() && twins.src_sizes.is_empty());
+        let expand = |handles: &[D3D12_CPU_DESCRIPTOR_HANDLE], sizes: &[u32]| -> Vec<usize> {
+            handles.iter().zip(sizes).flat_map(|(handle, &n)| (0..n).map(move |i| handle.ptr + i as usize * 32)).collect()
+        };
+        let actual: Vec<_> = expand(&main.dsts, &main.dst_sizes).into_iter().zip(expand(&main.srcs, &main.src_sizes)).collect();
+        let expected: Vec<_> = pairs.into_iter().chain(pairs.into_iter().map(|(dst, src)| (dst + 4096, src + 32))).collect();
+        assert_eq!(actual, expected);
+        main.clear();
+        assert!(main.dsts.is_empty() && main.srcs.is_empty() && main.dst_sizes.is_empty() && main.src_sizes.is_empty());
+    }
 }
 
 impl TableBatch {
     /// Clears all buffered handles and retired resources while keeping capacity.
     pub(crate) fn clear(&mut self) {
-        self.dsts.clear();
-        self.srcs.clear();
+        self.copies.clear();
+        self.twins.clear();
         self.retired.clear();
     }
 }
