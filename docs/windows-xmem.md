@@ -135,6 +135,49 @@ matched both backups, and no screenshots were viewed. Further work needs
 to address preparation/copy dependencies and the Windows memory path; this
 result does not establish that range checks alone can approach 45 fps.
 
+### GPU-copy eligibility trials
+
+Two further candidates attempted to move shared-to-shared CPU buffer copies
+into GPU preludes interleaved with their original lists. They retained mirrors
+through fence completion and checked mapping epochs before submission. The
+first required a list with no other CPU reads or writes. The second allowed
+disjoint CPU read ranges (whole shadows for refreshes/snapshots) and normal
+completion publications; arbitrary CPU work and placed-copy preparation still
+prevented conversion. A changed classification fell back to single-list
+submission before preparation. The model checked 32,768 operation sequences,
+including dependent copy chains and preceding shader writes; copy bounds and
+physical-alias/ABA checks also passed. Release/diagnostics builds and policy
+checks passed.
+
+Both independent-seed Windows VM walking trials retained enhanced 1080p and
+disabled frame generation, with 20 caption samples and no screenshots:
+
+| Candidate | Mean ms | Native fps | Converted copies in motion log intervals |
+| --- | ---: | ---: | ---: |
+| No CPU reads in a copied list | 118.275 | 8.45 | 0 |
+| Disjoint CPU reads allowed | 123.405 | 8.10 | 0 |
+
+For the second candidate, 19 motion log intervals recorded 1,935 refusals for
+other CPU preparation, 438 for missing shared imports and 167 for reads of a
+copy's destination. These counts include repeated classification of the same
+list. Preparation/fence wait/copyback averaged 42.72/55.47/11.44 ms per logged
+frame. No copy was converted, so these trials **do not validate the new GPU
+command path or measure its speed**. Both candidate patches were archived
+outside the repository and withdrawn. No GPU-copy switch is implemented in
+this tree. Further copy offloading must handle the actual CPU dependencies
+and source allocations, not just shared-to-shared copies in isolated lists.
+
+A read-only native WDDM query then reported hardware GPU scheduling already
+supported and enabled on the passed-through W7800 (`KMTQAITYPE_WDDM_2_7_CAPS`,
+raw flags 11). The registry had no explicit `HwSchMode` value; that absence
+was not evidence that scheduling was disabled. No scheduling setting or
+driver was changed. The source is `scripts/windows-gpu-scheduler-probe.cpp`:
+build with MSVC and link `dxgi.lib gdi32.lib`, then run **in the VM** with
+`VICTORY_WINDOWS_XMEM_TEST=1`. It creates no D3D12 workload and prints JSON.
+
+The normal executable/configuration were restored and all nine user saves
+matched both protected snapshots. The 45-native-fps target remains unmet.
+
 ## Isolated setup
 
 Build `cargo build --locked --release -p victory`. Copy the executable into a

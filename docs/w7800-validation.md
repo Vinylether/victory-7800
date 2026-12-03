@@ -415,3 +415,14 @@ over previous shared candidates or the 25.71 fps stable reference. Source
 was archived and withdrawn; normal binaries, settings and user saves were
 preserved. See [the implementation record](windows-xmem.md#withdrawn-range-batching-experiment)
 for submission counts and limits. The 45-native-fps objective remains unmet.
+
+GPU-copy eligibility trials then measured 8.45 and 8.10 native fps with the
+same enhanced image settings, each on a separate seed for 20 seconds. Neither
+converted any buffer copies: the second candidate still encountered other
+CPU preparation, unimported source/destination memory and reads of copied
+results. Both were archived and withdrawn. The GPU prelude itself was not
+exercised by these gameplay tests. A direct read-only WDDM capability query
+confirmed hardware GPU scheduling already enabled on the W7800; no registry
+or driver change was made. Normal gameplay was restored without test input,
+and all nine saves matched both protected backups again. See
+[GPU-copy eligibility trials](windows-xmem.md#gpu-copy-eligibility-trials).
