@@ -106,7 +106,29 @@ The isolated walking run stalled: 44.39 displayed fps, 19.61 native fps, a 23.2 
 
 The selected executable was also tested with `VICTORY_FRAME_INTERVAL_MS=16.667` and `VICTORY_TITLE_FPS=60`. Its existing loader patches the simulation-rate setting with the frame-rate setting. The isolated 1080p walking trial measured 48.94 displayed fps and 24.03 native fps, with a 41.2 fps minimum five-second average and a 33 fps lowest one-second bucket. All 64 title samples were collected with no missed desktop frames. The setting did not improve the selected result and was not added to the normal profile.
 
-The Windows guest reports its own Hyper-V hypervisor enabled and VBS running, with no named security service reported as running. A boot-setting change could reduce nested virtualization overhead, but its effect on gameplay has not been measured. The original boot configuration was backed up, and reversible scripts were prepared outside the repository. Changing `hypervisorlaunchtype` from `Auto` to `Off` is pending explicit user confirmation because it changes the guest's security isolation and nested virtualization functionality. It has not been applied.
+The Windows guest originally reported its own Hyper-V hypervisor enabled and VBS running. After explicit user authorization for this game-only VM, `hypervisorlaunchtype` was changed from `Auto` to `Off` and the guest restarted. The boot setting and VBS status 0 were verified after restart; the original boot configuration and a restoration script are retained outside the repository. The host's Hyper-V enlightenments were not removed. The first walking run was interrupted by a user pause: its completed 30..58-second segment measured 58.29 displayed / 29.07 native fps, which is directional evidence only, not a completed acceptance test.
+
+## Descriptor synchronization follow-up
+
+A fresh 12-second stack sample of the selected descriptor source, built with stack profiling but without GPU diagnostics, still found submission waits on write queries and heap synchronization. Of 449 submit-thread samples, 72 were in write-query completion and 33 in alias protection. Of 491 heap-sync-thread samples, 74 were in memory protection calls and 293 in its condition-variable wait. This diagnostic run is not a frame-rate acceptance result.
+
+Disabling only background early heap polling (`VICTORY_HEAP_SYNC_EARLY=0`), while retaining the required submission synchronization, measured 50.06 displayed fps and 24.68 native fps in the isolated 1080p walking route. The lowest five-second average was 43.8 fps and the lowest one-second bucket 40 fps, with all 64 title samples and no missed desktop frames. The small average change and lower native/low-frame results do not establish an improvement over the selected 49.76 displayed / 25.14 native / 44.6 minimum-five-second result. The setting was rejected and the normal profile was not changed.
+
+## Resource-view cache experiment
+
+A bounded per-thread cache of resource views checked complete record keys and a release revision before reusing entries. The revision changed under the existing write lock before released views were invalidated; cache fills read the entry and revision under one read lock. Twelve descriptor tests passed, including cross-thread resource release and address reuse; release compilation and diagnostics checking passed. Its isolated walking run regressed to 32.15 displayed / 16.11 native fps, with a 27.4 fps minimum five-second average. The source was archived outside the repository and withdrawn without installation.
+
+## Stability configuration after a scene-transition hang
+
+The installed executable was retained, but `VICTORY_PORT_CONSTANTS` was disabled after a reported scene-transition GPU hang. A separate copy of the latest user save loaded and completed a 90-second motion check without a new GPU watchdog report. The original hang was not deterministically reproduced, so this is a mitigation, not a proven root-cause fix. The portable profile now also keeps this setting off. Later benchmarks inherit the current production settings instead of an older fast-profile template. Historical shared-memory results above are not measurements of this revised configuration.
+
+## Retirement statistics contention
+
+The fresh stack sample contained 140 samples at the instruction immediately following a shared retirement-counter `lock add`. Disassembly of the project's own profiled executable identified that counter update; its only consumer is device-removal diagnostic text. Ordinary release builds now omit these updates, with the counters retained in diagnostics builds. The removal message explicitly says when totals are unavailable. Completion numbers, retirement queues, safety lag and resource lifetimes are unchanged.
+
+Release compilation, diagnostics checking, two retirement lifetime/concurrency tests and asset policy passed. With the guest hypervisor off and the current stable profile (`VICTORY_PORT_CONSTANTS=0`), the isolated walking trial measured 55.30 displayed fps and 27.70 native fps. Its lowest five-second average was 49.2 fps, lowest one-second bucket 48 fps, with 64 title samples and no missed desktop frames. This is a combined configuration result, not an isolated estimate of the counter change's benefit. No screenshots or stack sampling were taken during the measurement.
+
+Setting the title rate to 60 on this same stable candidate measured 55.88 displayed / 28.07 native fps, minimum five-second average 50.2 fps and minimum one-second bucket 48 fps, with no missed desktop frames. This small difference did not establish attainment of 60 fps or justify changing the normal title-rate setting, which remains unchanged.
 
 ## Earlier driving work
 

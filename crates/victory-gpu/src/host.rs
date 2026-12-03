@@ -505,10 +505,12 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
+    #[cfg(feature = "diagnostics")]
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.push(started, Retired::Any(Box::new(object)));
 }
@@ -518,10 +520,12 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
+    #[cfg(feature = "diagnostics")]
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.push(started, Retired::Resource(object));
 }
@@ -534,10 +538,12 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        #[cfg(feature = "diagnostics")]
         RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
         drop(objects);
         return;
     }
+    #[cfg(feature = "diagnostics")]
     RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
     RETIRED.extend(started, objects.into_iter().map(Retired::Resource));
 }
@@ -692,6 +698,9 @@ fn bury_timed(gone: Vec<(u64, Retired)>) {
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
+/// These shared counters are diagnostic only: updating one cache line on
+/// every descriptor batch otherwise serializes the recording threads.
+#[cfg(feature = "diagnostics")]
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -762,13 +771,19 @@ pub(crate) fn removal_context() -> String {
         2 => "waiting for the card to run a submission",
         _ => "copying back what a submission wrote (nothing of ours was running on the card)",
     };
+    #[cfg(feature = "diagnostics")]
+    let retirements = format!(
+        "objects let go at once {} and after a running submission {}",
+        RETIREMENTS[0].load(Ordering::Relaxed),
+        RETIREMENTS[1].load(Ordering::Relaxed),
+    );
+    #[cfg(not(feature = "diagnostics"))]
+    let retirements = "retirement totals disabled (diagnostics build required)";
     let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; {retirements}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
-        RETIREMENTS[0].load(Ordering::Relaxed),
-        RETIREMENTS[1].load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
