@@ -179,6 +179,24 @@ The descriptor candidate shared the COM reference already owned by a recording's
 
 A fresh additive snapshot of the user's latest saves was made and verified on both the workstation and VM (`user-progress-20261203-033015`). All nine active save files still matched it after the trials. The normal executable remains `e72532085b8b5f120295142d655262f68167e963dd467b4dd1d1a425d2192404`. Walking 60 fps and sustained driving 30 fps remain unfinished.
 
+## Write-watch scheduling and allocation-boundary follow-up
+
+These three isolated walking trials retain the same enhanced image-quality settings and stable system configuration. All completed with 64 title samples, no missed accumulated desktop frames and no screenshots or stack profiling. The latest stable comparison remains 54.36 displayed / 27.30 native fps, with a 48.8 fps minimum five-second average.
+
+| Trial | Display average | Native average | Lowest 5-second average | Lowest 1-second bucket |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronous write-watch queries on the stable release | 54.27 | 27.09 | 48.4 | 47 |
+| Queries separated at allocation boundaries | 53.88 | 27.00 | 46.8 | 43 |
+| Six command-translation threads on the stable release | 44.67 | 22.18 | 39.4 | 35 |
+
+The synchronous query trial changed only VICTORY_ASK_FIRST on the installed stable executable. It separated query scheduling from the earlier rejected retirement-batching experiment. It did not improve frame rate, so asynchronous queries remain selected.
+
+The allocation-boundary candidate used QueryVirtualMemoryInformation for a per-pass hint about the allocation's bounds and private/mapped classification. Nearby ranges stopped combining at the allocation boundary, and known mapped views were left to the existing guard fallback. Only successful GetWriteWatch calls could publish clean ranges; hints did not survive the asking pass. The approach was informed by the archived Kelvaroq 0045-watch-reservation patch and adapted to this tree's concurrent journal. Forty-two watch tests passed, including new checks for writes after successive askings and mapped-view fallback. Release compilation, diagnostics checking, asset policy and diff checks passed. The candidate was archived outside the repository and withdrawn because it showed no gameplay benefit. Six translation workers also regressed; the normal profile retains eight.
+
+A read-only check of the running QEMU process confirmed 65,612.65 MiB on host NUMA node 1 versus 2.81 MiB on node 0. Host CPUs 96..127 are on node 1. AnonHugePages was 67,096,576 KiB with no swapped memory. No host memory or scheduling settings were changed.
+
+The normal stable game was resumed at 2026-12-03T12:10:05Z with the original executable and configuration. Its nine active save files matched the protected dual snapshot. PORT_CONSTANTS remains disabled; neither these trials nor the source review establishes a fix for the earlier scene-transition hang. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
