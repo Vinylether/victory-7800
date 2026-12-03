@@ -74,6 +74,28 @@ An additional experiment used a tuple of the same three record words for list-vi
 
 The selected build retains reservations and coalesced copies, with the original retirement queue and cache key. Nine targeted tests passed for reservation boundaries, allocation pressure, copy pairing and raw twins; release compilation, diagnostics checking and asset policy passed. Its 49.76 displayed fps result is only a small single-run average difference from the previous 49.27 fps release, with a higher minimum five-second average (44.6 versus 41.2). It is not evidence of sustained 60 fps or an isolated causal speedup. Normal save configuration is preserved.
 
+## Alias protection batching experiment
+
+Contiguous alias blocks were prepared under the existing guard lock and protected with one Windows call only when VirtualQuery confirmed one uniformly protected mapped region. Single blocks, protection boundaries and failed calls kept the original fallback. A second variant also grouped consecutive already-protected owners whose aliases needed checking again. Both kept opening/rest/kernel-write exclusions and delayed publication. Forty-two watch tests passed, including four-block alias writes, kernel-write exclusions, repeated alias checks and a no-access protection boundary; release builds and diagnostics checks passed. The runtime log confirmed that the merged kernel path was used.
+
+The first variant measured 46.88 displayed fps (23.95 native), with a 38.6 fps minimum five-second average. Grouping repeated checks measured 43.42 displayed fps (21.66 native), minimum five-second average 38.2. Neither missed a desktop frame. Both changes were archived outside the repository and withdrawn. The installed descriptor release remains selected; fewer protection calls did not produce a measured gameplay improvement in these trials.
+
+## Nested TLB experiment and recovery
+
+The game VM was tested with QEMU `hv-tlbflush-ext` and `hv-tlbflush-direct`, keeping its existing 32 vCPUs, memory placement, GPU and Windows security settings. A private 64 MiB write-watch probe with 32 writing threads changed from 1.96775 ms to 1.9398 ms median reset time (20 measured rounds after five warmups). This small microbenchmark difference does not establish a gameplay speedup.
+
+After reboot, the desktop session initially returned at 1280x720. The walking comparison was therefore excluded; the test helper now requires a 1920x1080 desktop before motion begins. The host subsequently rebooted during the isolated trial for an undetermined reason. Neither experiment has a valid comparable gameplay result. Both additional CPU flags were withdrawn by restoring the exact backed-up VM launch script before restarting the VM. No Windows security setting was changed. User saves had been checked against the protected backup before testing; the trial used an independent seed.
+
+## Recording parallelism
+
+Increasing only `VICTORY_THIN_THREADS` from eight to twelve on the installed descriptor binary measured 48.85 displayed fps and 24.46 native fps, with a 41.2 fps minimum five-second average, 33 fps minimum one-second bucket and no missed desktop frames. The 1920x1080 desktop check passed and all 64 title samples were collected without screenshots or stack profiling. This did not improve the selected 49.76 displayed fps / 44.6 minimum-five-second result. The twelve-thread setting was rejected; the normal profile retains eight.
+
+## Whole-program compiler optimization
+
+The same selected descriptor source was rebuilt with the existing `dist` profile (fat LTO, one codegen unit) and `-C target-cpu=x86-64-v3`, using Rust 1.98.1. Compilation and the executable's version command passed. An isolated 1080p walking trial with the original eight recording threads measured 49.91 displayed fps and 25.14 native fps, but its minimum five-second average fell to 38.6 fps and its lowest one-second bucket was 31 fps. All 64 title samples were collected, with no screenshots, stack profiling or missed desktop frames.
+
+The small average difference does not establish a gain, and the worse low-frame-rate result does not support replacing the selected 49.76 / 44.6 fps release. This compiler build was archived outside the repository and was not installed. The normal executable, eight-thread setting and enhanced quality configuration remain selected. Walking 60 fps and driving 30 fps remain unverified.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
