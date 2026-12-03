@@ -112,13 +112,36 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// not committed, refused by the host; regions forgotten because the title
 /// mapped other pages there. Then, since the last line: fills read out of
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
-/// touch it, their bytes.
-static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// touch it, their bytes, and directly bound table CBVs.
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+}
+
+/// Experimental zero-copy table CBVs. D3D12 requires 256-byte alignment
+/// and coverage of the rounded view size; other views keep scratch fills.
+/// The returned shadow owns the heap and composite mirror. The caller must
+/// retain it in the command list with `refresh` until that list retires.
+pub(crate) fn constant(address: u64, size: u32) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !synchronous() || !*ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_CBV").is_some_and(|v| v == "1"))
+        || size == 0 || size > 65536 || address % 256 != 0
+    {
+        return None;
+    }
+    let padded = u64::from(size).next_multiple_of(256);
+    if !wanted(address, padded) {
+        return None;
+    }
+    let shadow = crate::shadow::find(address, padded)?;
+    if !shadow.in_place() || shadow.left(address) < padded || shadow.gpu(address) % 256 != 0 {
+        return None;
+    }
+    STATS[13].fetch_add(1, Ordering::Relaxed);
+    Some(shadow)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -333,10 +356,10 @@ pub(crate) fn log(frames: f64) {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
+        "shared graphics memory: {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+         forgotten (other pages mapped there); {:.0} table CBVs bound directly per frame",
         s[0],
         s[1] >> 20,
         s[2],
@@ -349,6 +372,7 @@ pub(crate) fn log(frames: f64) {
         s[5],
         s[6],
         s[7],
+        per[4],
     );
 }
 

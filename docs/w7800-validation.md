@@ -317,11 +317,28 @@ converter stack, even with 32 MiB per worker. LLVM loop simplification made that
 standalone sample compile, but it still failed SPIR-V structural validation;
 that workaround was not integrated.
 
+The subsequent Windows build of vkd3d-proton development commit `0959f0e`
+and dxil-spirv `7ce4a2d` resolves all three isolated converter failures. Actual
+W7800 pipeline creation and Vulkan 1.3 SPIR-V validation passed for each, as did
+the shared-memory compute/remap probe. The game then completed a 30-second
+walking test, mostly around 2 fps with compilation still in progress. A second
+fresh-seed diagnostic walk averaged 232.625 ms over 20 caption samples
+(approximately 4.30 fps), with later warmer idle intervals around 7–8 fps.
+These intervals are not comparable speedup measurements. A separate restart
+failed with a null write in title code while loading; the cause is unresolved.
+
+Follow-up opt-in changes bind aligned shared table CBVs without scratch fills
+and group lists that cannot publish title-memory writes before the next list's
+preparation. CPU copies and callbacks form boundaries; groups remain fully
+synchronous. The combined candidate reproduced the earlier loading exception
+with diagnostic timing both enabled and disabled, so neither attempt supplies
+performance evidence for these changes. Release compilation and the repository
+asset-policy check passed. Neither option is installed in the normal profile.
+
 All candidates used independent save copies, frame generation off, and the
-existing enhanced 1080p settings. No candidate reached the walking benchmark;
-menu/loading rates are excluded. There is no measured gameplay improvement or
-native 45 fps result. The shared-memory path is a default-off prototype with
-conservative per-list waits, not an installed optimization. See
+existing enhanced 1080p settings. Loading rates are excluded. There is no
+measured improvement over the installed renderer or native 45 fps result.
+The shared-memory path and new optimizations remain default-off. See
 [Windows xmem](windows-xmem.md) for implementation and reproduction details.
 
 During local follow-up, the VM host rebooted outside the issued test commands.

@@ -4884,6 +4884,14 @@ impl State {
                 }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // Shared memory is already GPU-visible. Aligned CBVs
+                        // can bind it directly, keeping the mapping alive with
+                        // this list instead of allocating and filling scratch.
+                        if let Some(shadow) = crate::port::constant(address, size) {
+                            shadow.refresh(list, address, u64::from(size));
+                            host.constant_at_into(index, &shadow.buffer, shadow.gpu(address), size, &mut batch);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null_into(index, &mut batch);
                             continue;

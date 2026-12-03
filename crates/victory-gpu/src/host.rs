@@ -3068,6 +3068,27 @@ pub(crate) fn late() -> bool {
     late_stage() > 0
 }
 
+fn shared_batching() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_BATCH").is_some_and(|v| v == "1"))
+}
+
+fn shared_cpu_writes(list: &HostList) -> bool {
+    list.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(_) | Step::Run(_)))
+}
+
+fn shared_publishes(list: &HostList) -> bool {
+    let d = list.deferred();
+    !d.backs.is_empty() || !d.texture_backs.is_empty() || !d.writes.is_empty()
+        || d.copies.iter().any(|s| matches!(s, Step::GpuWrite(..) | Step::Run(_)))
+}
+
+fn shared_batch_safe(runs: &[&HostList]) -> bool {
+    runs.len() <= 1 || (shared_batching()
+        && runs[..runs.len() - 1].iter().all(|r| !shared_publishes(r))
+        && runs[1..].iter().all(|r| !shared_cpu_writes(r)))
+}
+
 /// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
 fn late_stage() -> u8 {
     if crate::port::synchronous() {
@@ -6415,15 +6436,30 @@ impl Host {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         if crate::port::synchronous() {
-            // Preparation of a later list can read title memory written by
-            // an earlier list's GPU commands. Complete and invalidate the
-            // earlier list before beginning the next list's CPU steps.
-            for run in runs {
-                let _ = self.submit(&[*run], &[], false, false);
-            }
+            self.execute_shared(runs);
             return;
         }
         let _ = self.submit(runs, &[], false, false);
+    }
+
+    /// Batch read-only lists, but finish every list that publishes title
+    /// memory before preparing another. Later CPU copies are also boundaries:
+    /// they could overwrite shared bytes an earlier list has yet to read.
+    fn execute_shared(&self, runs: &[&HostList]) {
+        let mut first = 0;
+        for i in 0..runs.len() {
+            if i > first && (!shared_batching() || shared_cpu_writes(runs[i])) {
+                let _ = self.submit(&runs[first..i], &[], false, false);
+                first = i;
+            }
+            if shared_publishes(runs[i]) {
+                let _ = self.submit(&runs[first..=i], &[], false, false);
+                first = i + 1;
+            }
+        }
+        if first < runs.len() {
+            let _ = self.submit(&runs[first..], &[], false, false);
+        }
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -6448,9 +6484,8 @@ impl Host {
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
         if crate::port::synchronous() {
-            for &i in &order {
-                let _ = self.submit(&[lists[i].host()], &[], false, false);
-            }
+            let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+            self.execute_shared(&runs);
             crate::list::recycle(lists, &order);
             return;
         }
@@ -6892,8 +6927,8 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        assert!(!crate::port::synchronous() || (!late && !publish && runs.len() <= 1),
-            "synchronous shared memory requires completed single-list submissions");
+        assert!(!crate::port::synchronous() || (!late && !publish && shared_batch_safe(runs)),
+            "shared memory requires completed submissions with no preparation hazards");
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
