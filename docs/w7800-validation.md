@@ -96,6 +96,18 @@ The same selected descriptor source was rebuilt with the existing `dist` profile
 
 The small average difference does not establish a gain, and the worse low-frame-rate result does not support replacing the selected 49.76 / 44.6 fps release. This compiler build was archived outside the repository and was not installed. The normal executable, eight-thread setting and enhanced quality configuration remain selected. Walking 60 fps and driving 30 fps remain unverified.
 
+## Duplicate write-query ranges
+
+An experimental build removed exactly repeated page ranges before the early query and its fallback pass. Distinct overlapping ranges remained separate so that an invalid larger range could not hide a valid smaller one. Forty-two watch tests passed, including fresh writes in consecutive submissions, failed duplicate queries and the existing refresh fallback. Release compilation and diagnostics checking passed.
+
+The isolated walking run stalled: 44.39 displayed fps, 19.61 native fps, a 23.2 fps minimum five-second average, and an empty one-second desktop bucket. It collected 60 title samples instead of the usual 64 and missed no accumulated desktop frames. The experiment was archived outside the repository and its source withdrawn; it was not installed. Fewer redundant system calls did not demonstrate a gameplay improvement.
+
+## Frame limiter on the selected descriptor release
+
+The selected executable was also tested with `VICTORY_FRAME_INTERVAL_MS=16.667` and `VICTORY_TITLE_FPS=60`. Its existing loader patches the simulation-rate setting with the frame-rate setting. The isolated 1080p walking trial measured 48.94 displayed fps and 24.03 native fps, with a 41.2 fps minimum five-second average and a 33 fps lowest one-second bucket. All 64 title samples were collected with no missed desktop frames. The setting did not improve the selected result and was not added to the normal profile.
+
+The Windows guest reports its own Hyper-V hypervisor enabled and VBS running, with no named security service reported as running. A boot-setting change could reduce nested virtualization overhead, but its effect on gameplay has not been measured. The original boot configuration was backed up, and reversible scripts were prepared outside the repository. Changing `hypervisorlaunchtype` from `Auto` to `Off` is pending explicit user confirmation because it changes the guest's security isolation and nested virtualization functionality. It has not been applied.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
