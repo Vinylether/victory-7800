@@ -401,3 +401,17 @@ This establishes a functional native import and completed gameplay, but no
 performance gain or image-correctness result. The experimental mode is not
 installed in the normal profile. All nine active saves matched both protected
 snapshots after host recovery.
+
+### Windows xmem range-batching follow-up
+
+A new default-off candidate allowed preparation reads of disjoint memory
+ranges after shared GPU writes, with mapping epochs checked before sending
+GPU work. It passed 32,768 two-memory scheduling sequences and the earlier
+3,125 sequence regression. The independent-seed VM trial completed with no
+mapping-proof abort and no screenshots: enhanced 1920x1080, Series X, grass
+1.25, LOD 1.5, texture updates 12, frame generation off, 20 motion samples.
+Mean caption time was 118.885 ms (**8.41 native fps**). This showed no gain
+over previous shared candidates or the 25.71 fps stable reference. Source
+was archived and withdrawn; normal binaries, settings and user saves were
+preserved. See [the implementation record](windows-xmem.md#withdrawn-range-batching-experiment)
+for submission counts and limits. The 45-native-fps objective remains unmet.

@@ -106,6 +106,35 @@ impossible. The current prototype imports system-memory sections instead.
 The separate legacy `VICTORY_PORT_CONSTANTS` and `VICTORY_CARD_AWAKE` switches
 remain zero in the normal profile. Do not use the prototype as the stable build.
 
+### Withdrawn range-batching experiment
+
+A subsequent `BATCH=3` candidate allowed CPU reads after shared GPU writes
+when their ranges were disjoint. Ordinary refresh/snapshot reads used the
+entire shadow span. Whole-shadow generation and alias proofs were captured
+under a short mapping read lock. Per-import epochs tracked virtual remaps,
+new physical aliases and section-handle reuse before the actual mapping or
+lazy-view publication; preparation held no mapping lock. Changed proofs
+aborted before GPU submission. CPU copies remained single-list groups.
+
+The candidate passed 32,768 two-memory CPU/GPU ordering sequences, the existing
+3,125 ordering sequences, a physical-alias/ABA test, release compilation,
+diagnostics compilation and asset policy. Its isolated Windows VM walking
+trial retained enhanced 1080p and disabled frame generation. Twenty caption
+samples averaged 118.885 ms, or **8.41 native fps**. Nineteen log intervals
+covering the route counted 39,861 lists in 20,577 groups (1.94 lists/group),
+with mean logged per-frame preparation 41.61 ms, fence wait 54.18 ms and
+copyback 10.53 ms. No mapping-proof abort occurred. Counts are submission
+counts, not milliseconds saved or a controlled speedup measurement.
+
+There was no demonstrated improvement over the earlier shared candidates,
+and performance remained far below the stable 25.71 fps reference. The
+candidate was archived outside the repository and withdrawn; **BATCH=3 is
+not implemented in this tree**. No experimental binary was installed. The
+normal game and unchanged configuration were restored, all nine user saves
+matched both backups, and no screenshots were viewed. Further work needs
+to address preparation/copy dependencies and the Windows memory path; this
+result does not establish that range checks alone can approach 45 fps.
+
 ## Isolated setup
 
 Build `cargo build --locked --release -p victory`. Copy the executable into a
