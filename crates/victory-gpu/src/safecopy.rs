@@ -13,6 +13,75 @@
 
 use std::sync::OnceLock;
 
+// Read-only comparison with the same recoverable fault contract as copy.
+// Volatile registers only; this leaf needs no stack or unwind frame.
+std::arch::global_asm!(
+    ".globl victory_safe_equal",
+    ".globl victory_safe_equal_at",
+    ".globl victory_safe_equal_after",
+    ".globl victory_safe_equal_failed",
+    "victory_safe_equal:",
+    "xor r9d, r9d",
+    "cmp r8, 32",
+    "jb 3f",
+    "victory_safe_equal_at:",
+    "2:",
+    "vmovdqu ymm0, [rcx + r9]",
+    "vpxor ymm0, ymm0, [rdx + r9]",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    "add r9, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 2b",
+    "3:",
+    "test r8, r8",
+    "jz 6f",
+    "4:",
+    "mov al, [rcx + r9]",
+    "cmp al, [rdx + r9]",
+    "jne 5f",
+    "inc r9",
+    "dec r8",
+    "jnz 4b",
+    "6:",
+    "victory_safe_equal_after:",
+    "mov eax, 1",
+    "vzeroupper",
+    "ret",
+    "5:",
+    "mov eax, 2",
+    "vzeroupper",
+    "ret",
+    "victory_safe_equal_failed:",
+    "xor eax, eax",
+    "vzeroupper",
+    "ret",
+);
+
+unsafe extern "C" {
+    fn victory_safe_equal(a: *const u8, b: *const u8, len: usize) -> u32;
+    fn victory_safe_equal_at();
+    fn victory_safe_equal_after();
+    fn victory_safe_equal_failed();
+}
+
+/// Compare without a temporary copy. None means an unreadable page or no
+/// guarded AVX2 path; callers retain their ordinary fault-safe fallback.
+///
+/// # Safety
+/// Each non-title range must remain readable for `len` bytes. Title ranges
+/// may change mappings, as with `copy`; neither range is written here.
+pub(crate) unsafe fn equal(a: *const u8, b: *const u8, len: usize) -> Option<bool> {
+    if !on() || !std::is_x86_feature_detected!("avx2") { return None; }
+    // SAFETY: on() installed the handler; bounds and owner are the caller's.
+    match unsafe { victory_safe_equal(a, b, len) } {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
 std::arch::global_asm!(
     ".globl victory_safe_copy",
     ".globl victory_safe_copy_at",
@@ -461,8 +530,12 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
-/// it is [`copy`]'s.
+/// it is one of the guarded copy, comparison or merge routines.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+    let (from, to) = (victory_safe_equal_at as *const () as usize, victory_safe_equal_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_equal_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_copy_vector_at as *const () as usize, victory_safe_copy_vector_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_vector_failed as *const () as usize);
@@ -530,6 +603,43 @@ mod tests {
                     assert_eq!(to[da..da + len], from[sa..sa + len]);
                     assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_comparison_checks_tails_and_recovers_missing_pages() {
+        assert!(on());
+        if !std::is_x86_feature_detected!("avx2") { return; }
+        let (a, b) = (Pages::new(8192), Pages::new(8192));
+        a.fill(); b.fill();
+        // No graphics device: only CPU pages and the exception handler.
+        unsafe {
+            for offset in 0..32 {
+                for len in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 255, 4096] {
+                    assert_eq!(equal(a.0.add(offset), b.0.add(offset), len), Some(true));
+                    for at in [0, len / 2, len.saturating_sub(1)] {
+                        if len == 0 { continue; }
+                        let byte = b.0.add(offset + at);
+                        let old = byte.read();
+                        byte.write(old ^ 0x80);
+                        assert_eq!(equal(a.0.add(offset), b.0.add(offset), len), Some(false));
+                        byte.write(old);
+                    }
+                }
+            }
+            let mut old = 0;
+            assert_ne!(VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            assert_ne!(VirtualProtect(b.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            for len in 0..=96 {
+                let at = 4096 - len;
+                assert_eq!(equal(a.0.add(at), b.0.add(at), len), Some(true));
+                assert_eq!(equal(a.0.add(at), b.0.add(at), len + 1), None);
+            }
+            // Faults on either operand, in vector and scalar instructions.
+            for len in [1usize, 32, 64] {
+                assert_eq!(equal(a.0.add(4096), b.0, len), None);
+                assert_eq!(equal(a.0, b.0.add(4096), len), None);
             }
         }
     }

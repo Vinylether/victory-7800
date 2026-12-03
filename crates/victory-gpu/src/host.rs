@@ -11257,6 +11257,11 @@ impl Meter {
                 SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             let back_ms = COPY_BACK[0].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
             tracing::info!(fps, prepare_ms, wait_ms, back_ms, "Windows xmem: frame costs");
+            if crate::windows_xmem::direct_compare() {
+                let [compares, bytes, fallbacks] = std::array::from_fn(|i|
+                    crate::windows_xmem::COMPARES[i].swap(0, Ordering::Relaxed));
+                tracing::info!(compares, bytes, fallbacks, "Windows xmem: direct copy checks");
+            }
         }
         // Telemetry only: avoid the resource census and driver queries when
         // timings are disabled. Presentation clocks and the caption stay live.

@@ -384,7 +384,76 @@ defer mode `2` in the retained source. Normal gameplay and saves were restored.
 Further work needs to address the dominant writer dependencies or the memory
 backend, rather than assuming overlap of read-only batches will reach 45 FPS.
 
-The normal installed renderer remains faster than both shared candidates. Do not interpret loading FPS
+### Withdrawn bounded fence polling
+
+A native candidate first checked the fence value and then polled for at most
+500 microseconds before registering the original event wait. The helper,
+synchronous submission and deferred settlement paths used it. An exact CPU
+test rejected `UINT64_MAX` (device removal) as successful completion; release,
+diagnostics and asset checks passed.
+
+The enhanced FG-off 20-second walking trial measured 115.620 ms, or 8.65 FPS.
+Across 19 log intervals in the sampled motion, 1,643 checks found an already
+completed fence, 18,051 completed during polling and 6,781 used events. Summed
+polling time across helper and submission threads was 6.30 seconds; this is
+thread time spent, not wall time saved. Coarse per-frame averages were 41.35 ms
+preparation, 52.63 ms waits and 10.16 ms write publication/copyback. The result
+does not establish a gain over the previous cached-batch trial (8.67 FPS),
+and remains far below the installed renderer's 25.71 FPS reference. Cache and
+launch histories differ. The polling experiment was archived and withdrawn.
+
+### Withdrawn explicit conditional CPU copies
+
+`CopyMemoryToMemoryX` previously fell back to an opaque `Step::Run` callback.
+Its addresses were known at recording, but submission treated it as an
+arbitrary write anywhere: every callback ended the write-watch asking and a
+shared group. An experimental `VICTORY_WINDOWS_XMEM_TYPED_COPIES=1` instead
+recorded `Step::CheckedCopy(destination, source, length)`. This remained a CPU
+copy, retained both full-range committed checks at submission, and permitted
+overlapping ranges, exactly like the original fallback. The ordinary card-step
+planner did not lift it to GPU copy commands.
+
+The destination was journaled explicitly. A destination without a complete
+physical non-alias proof still reset the journal; descriptor invalidation,
+refresh ordering and CPU-write group boundaries stayed conservative. An exact
+CPU-only regression checked both overlap directions and verified that a
+partially uncommitted source or destination left the committed destination
+bytes unchanged.
+
+The enhanced FG-off 20-second walking trial measured 124.800 ms (8.01 FPS).
+The 19 sampled log intervals reported zero successful conditional copies and
+zero bytes. These counters do not distinguish absent calls from copies skipped
+by the committed-range guard. No benefit was established; the source was
+archived and withdrawn. Preparation, waits and copyback/publication averaged
+44.33, 55.22 and 11.90 ms per logged frame respectively.
+
+### Direct comparison after placed copies
+
+`VICTORY_WINDOWS_XMEM_COMPARE=1` replaces the extra allocation and readback
+copy used to check a placed copy's CPU destination with a guarded AVX2 equality
+comparison. It retains the original byte-equality check and does not assume
+that a successful write proves later equality. Missing pages or disabled safe
+copy/AVX2 support fall back to the original read-and-compare path. The assembly
+touches only the requested bytes, modifies no memory and uses the existing
+exception-handler redirection mechanism. This experimental flag is off by
+default and requires Windows xmem.
+
+An exact CPU-only regression covers lengths and unaligned starts, differences
+in the first/middle/final bytes, ranges ending at a protected page, and faults
+on either comparison operand in both scalar and vector instructions.
+
+The enhanced FG-off 20-second walking trial measured 130.120 ms (7.69 FPS).
+Its 19 sampled log intervals completed 2,996 direct comparisons over 13,362,142
+requested bytes, with zero fallbacks. This confirms that the game exercised
+the path and avoided those temporary allocations and copies. The volume is
+small compared with the frame's remaining work: coarse averages were 47.68 ms
+preparation, 56.98 ms waits and 11.10 ms copyback/publication. No FPS improvement
+is established, and different cache/launch histories prevent attributing the
+difference to this change alone. The guarded primitive remains opt-in for
+further backend work; it was not installed in the normal game. All three trials
+in this continuation were screenshot-free and used independent save copies.
+
+The normal installed renderer remains faster than the shared candidates. Do not interpret loading FPS
 as gameplay FPS or install this experimental runtime into the normal profile.
 
 For local diagnosis, `VICTORY_PIPELINE_TRACE=1` records driver call/return pairs;

@@ -15,6 +15,15 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM").is_some_and(|v| v == "1" || v == "native"))
 }
 
+pub(crate) fn direct_compare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    enabled() && *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_COMPARE").is_some_and(|v| v == "1"))
+}
+
+// Completed direct comparisons, bytes, and fallbacks to read_into.
+pub(crate) static COMPARES: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 struct View {
     address: usize,
     bytes: usize,

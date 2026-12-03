@@ -95,6 +95,16 @@ impl Placed {
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
+        if crate::windows_xmem::direct_compare() {
+            // SAFETY: bytes owns the full reference; the title side can
+            // remap, and the guarded comparison reports that as failure.
+            if let Some(same) = unsafe { crate::safecopy::equal(self.dst as *const u8, bytes.as_ptr(), self.len) } {
+                crate::windows_xmem::COMPARES[0].fetch_add(1, Ordering::Relaxed);
+                crate::windows_xmem::COMPARES[1].fetch_add(self.len as u64, Ordering::Relaxed);
+                return same.then_some(bytes);
+            }
+            crate::windows_xmem::COMPARES[2].fetch_add(1, Ordering::Relaxed);
+        }
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
