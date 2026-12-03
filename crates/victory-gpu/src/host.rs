@@ -3070,6 +3070,9 @@ pub(crate) fn late() -> bool {
 
 /// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
 fn late_stage() -> u8 {
+    if crate::port::synchronous() {
+        return 0;
+    }
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
         if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
@@ -4886,12 +4889,25 @@ fn read_backs(list: &HostList) {
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
+    // Shared buffers already contain the GPU's writes. They need neither
+    // a snapshot nor a CPU copy, but ordinary mirrors and texture records
+    // must hear about writes that Windows write watching cannot observe.
+    // This is after the submission fence and before bottom-of-pipe signals.
+    let mut shared = Vec::new();
+    join_ranges(&mut shared, back.iter().filter(|(s, _)| s.in_place()).flat_map(|(_, ranges)| ranges.iter().copied()));
+    if !shared.is_empty() {
+        let pages: Vec<usize> = shared.iter().flat_map(|&(from, to)| from / 4096..to.div_ceil(4096)).collect();
+        let mut pages = pages;
+        pages.dedup();
+        let spans: Vec<_> = shared.into_iter().map(|(from, to)| (from, to - from)).collect();
+        crate::watch::landed_beside(&pages, &spans);
+    }
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            if shadow.carded() || shadow.in_place() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -4922,7 +4938,7 @@ fn hand_back(back: &[Declared]) {
         return;
     }
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.in_place() {
             // Done before (`Host::card_back`).
             shadow.copy_back_done(declared);
             continue;
@@ -6398,6 +6414,15 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
+        if crate::port::synchronous() {
+            // Preparation of a later list can read title memory written by
+            // an earlier list's GPU commands. Complete and invalidate the
+            // earlier list before beginning the next list's CPU steps.
+            for run in runs {
+                let _ = self.submit(&[*run], &[], false, false);
+            }
+            return;
+        }
         let _ = self.submit(runs, &[], false, false);
     }
 
@@ -6422,6 +6447,13 @@ impl Host {
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        if crate::port::synchronous() {
+            for &i in &order {
+                let _ = self.submit(&[lists[i].host()], &[], false, false);
+            }
+            crate::list::recycle(lists, &order);
+            return;
+        }
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -6860,6 +6892,8 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        assert!(!crate::port::synchronous() || (!late && !publish && runs.len() <= 1),
+            "synchronous shared memory requires completed single-list submissions");
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -7331,9 +7365,13 @@ impl Host {
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
                         WaitForSingleObject(self.event, INFINITE);
+                        if crate::port::synchronous() && self.fence.GetCompletedValue() < *submitted {
+                            fail(format_args!("shared-memory submission fence was not completed"));
+                        }
                         stood(started);
                         working(true);
                     }
+                    Err(e) if crate::port::synchronous() => fail(format_args!("shared-memory submission could not be waited for: {e}")),
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
             }

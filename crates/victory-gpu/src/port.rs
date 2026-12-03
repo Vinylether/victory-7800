@@ -75,14 +75,27 @@ const MOST: u64 = 512 << 20;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    synchronous() || *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Isolated experiment: shared memory with one resource per region and
+/// synchronous list preparation/execution/completion. The old asynchronous
+/// PORT_CONSTANTS path is not enabled by changing its normal setting.
+pub(crate) fn synchronous() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(crate::windows_xmem::enabled)
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
     end: u64,
+    /// A single identity for overlapping buffer views of this region.
+    /// Only the synchronous experiment uses this resource.
+    buffer: Option<ID3D12Resource>,
+    // Drop the placed resource before its heap, then release CPU views.
     heap: ID3D12Heap,
+    mirror: Option<std::sync::Arc<crate::windows_xmem::Mirror>>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -144,6 +157,10 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
+    place_in_with(device, start, len, synchronous())
+}
+
+fn place_in_with(device: &ID3D12Device, start: u64, len: u64, common: bool) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,16 +177,40 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
             n
         }
     };
-    let region = &regions[i];
+    let region = &mut regions[i];
+    if common {
+        if region.buffer.is_none() {
+            region.buffer = Some(crate::inplace::place(device, &region.heap, 0, region.end - region.start)
+                .map_err(|e| (6, format!("no common buffer placed in the region: {e}")))?);
+        }
+        let buffer = region.buffer.as_ref().expect("made above").clone();
+        let bias = start - region.start;
+        // SAFETY: the region's live buffer covers the requested title bytes.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
+        return Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias, mirror: region.mirror.clone() });
+    }
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, mirror: region.mirror.clone() })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+    if crate::windows_xmem::enabled() {
+        let (first, mirror) = crate::inplace::composite_mirror(at as usize, (end - at) as usize)
+            .map_err(|e| (3, e))?;
+        if !committed(mirror.address, mirror.bytes) {
+            return Err((4, "composite mirror contains uncommitted pages".to_owned()));
+        }
+        let heap = crate::inplace::open(device, crate::inplace::From::Part(mirror.address, mirror.bytes))
+            .map_err(|e| (5, format!("composite host import refused (vkd3d required): {e}")))?;
+        tracing::info!(start = format_args!("{first:#x}"), bytes = mirror.bytes,
+            view = format_args!("{:#x}", mirror.address), "Windows xmem: composite mirror imported");
+        return Ok(Region { start: first as u64, end: (first + mirror.bytes) as u64,
+            heap, buffer: None, mirror: Some(std::sync::Arc::new(mirror)) });
+    }
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
@@ -216,7 +257,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, buffer: None, mirror: None })
         }
         Err(e) => {
             unmap();
@@ -315,6 +356,28 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
+    fn test_device() -> Option<ID3D12Device> {
+        let Ok(name) = std::env::var("VICTORY_PORT_TEST_ADAPTER") else {
+            return crate::inplace::tests::warp();
+        };
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
+        // SAFETY: enumeration and device creation for the explicitly named
+        // test adapter. No title process or title allocations are involved.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI factory");
+            for i in 0..64 {
+                let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                let desc = adapter.GetDesc1().expect("adapter description");
+                if String::from_utf16_lossy(&desc.Description).contains(&name) {
+                    let mut device = None;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("test device");
+                    return device;
+                }
+            }
+        }
+        panic!("requested test adapter {name:?} not found");
+    }
+
     /// Only the title's 32-bit memory is asked for.
     #[test]
     fn only_memory_below_4_gib_is_wanted_with_the_switch() {
@@ -336,13 +399,64 @@ mod tests {
     /// show, at the buffer's offset, and its writes show in them; a second
     /// buffer in the stretch is placed in the same region.
     #[test]
-    fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
+    fn gpu_opens_a_composite_alias_of_nonconsecutive_section_pages() {
+        // Native D3D12 rejects this mapping. Run explicitly with the
+        // private vkd3d DLLs on the Windows gaming VM.
+        if std::env::var_os("VICTORY_WINDOWS_XMEM_TEST").is_none_or(|v| v != "1") { return; }
         let _turn = crate::indirect::tests::warp_turn();
-        let Some(device) = crate::inplace::tests::warp() else { return };
+        let Some(device) = test_device() else { return };
         if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            assert!(std::env::var_os("VICTORY_PORT_TEST_ADAPTER").is_none());
             return;
         }
         const K: usize = 64 << 10;
+        // SAFETY: our own section, placeholder and two views. The imported
+        // heap is released before those mappings are removed.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, 4 * K as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let hole = mem::VirtualAlloc2(process, std::ptr::null(), 2 * K,
+                mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+            assert!(!hole.is_null());
+            assert_ne!(mem::VirtualFree(hole.cast(), K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER), 0);
+            let mut views = Vec::new();
+            for (i, page) in [0usize, 3].into_iter().enumerate() {
+                let view = mem::MapViewOfFile3(section, process, hole.add(i * K).cast(), (page * K) as u64,
+                    K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null());
+                assert!(!mem::VirtualAlloc(view.Value, K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
+                std::ptr::write_bytes(view.Value.cast::<u8>(), (i + 0x31) as u8, K);
+                views.push(view);
+            }
+            let heap = crate::inplace::open(&device, crate::inplace::From::Part(hole as usize, 2 * K))
+                .expect("composite alias import across two nonconsecutive section ranges");
+            let buffer = crate::inplace::place(&device, &heap, 0, 2 * K as u64).expect("composite buffer");
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            assert_eq!(rig.fetch(&buffer, K as u64 - 32, 64).unwrap(), [vec![0x31; 32], vec![0x32; 32]].concat());
+            rig.store(&buffer, K as u64 - 16, &[0x5c; 32]).unwrap();
+            assert!(std::slice::from_raw_parts(hole.add(K - 16), 32).iter().all(|&b| b == 0x5c));
+            drop((rig, buffer, heap));
+            for (i, view) in views.into_iter().enumerate() {
+                assert_ne!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER), 0);
+                assert_ne!(mem::VirtualFree(hole.add(i * K).cast(), 0, mem::MEM_RELEASE), 0);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = test_device() else { return };
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+            assert!(std::env::var_os("VICTORY_PORT_TEST_ADAPTER").is_none(), "requested adapter must support shared-memory import");
+            eprintln!("shared-memory integration test skipped: WARP has no ID3D12Device13");
+            return;
+        }
+        const K: usize = 64 << 10;
+        for common in [false, true] {
         // SAFETY (the whole test): the section, placeholder and views made
         // here.
         unsafe {
@@ -371,8 +485,8 @@ mod tests {
             }
             let base = hole as u64;
             let (start, len) = (base + K as u64 + 0x40, 5 * K as u64);
-            let placed = place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
-            assert_eq!(placed.bias, 0x40);
+            let placed = place_in_with(&device, start, len, common).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            assert_eq!(placed.bias, if common { K as u64 + 0x40 } else { 0x40 });
             let mut rig = crate::inplace::Rig::new(&device).unwrap();
             for (i, b) in std::slice::from_raw_parts_mut(start as *mut u8, len as usize).iter_mut().enumerate() {
                 *b = (i * 7 + 3) as u8;
@@ -383,19 +497,35 @@ mod tests {
             assert!(std::slice::from_raw_parts((start + 3 * K as u64) as *const u8, 256).iter().all(|&b| b == 0x5a), "the card's write shows in the title's view");
             // Another buffer in the same stretch: the same region.
             let regions = REGIONS.lock().unwrap().len();
-            let second = place_in(&device, base + 6 * K as u64, 100).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            let second = place_in_with(&device, base + 6 * K as u64, 100, common).unwrap_or_else(|e| panic!("not placed: {e:?}"));
             assert_eq!(REGIONS.lock().unwrap().len(), regions, "one region for the stretch");
-            assert_eq!(second.bias, 0);
+            assert_eq!(second.bias, if common { 6 * K as u64 } else { 0 });
+            if common {
+                use windows::core::Interface;
+                let overlap = place_in_with(&device, start + 256, 1024, true).expect("overlapping view");
+                assert_eq!(placed.buffer.as_raw(), second.buffer.as_raw(), "one resource identity");
+                assert_eq!(placed.buffer.as_raw(), overlap.buffer.as_raw(), "overlaps use that same resource");
+                assert_eq!(overlap.gpu, placed.gpu + 256);
+                assert_eq!(placed.buffer.GetDesc().Width, 8 * K as u64);
+                rig.store(&overlap.buffer, overlap.bias, &[0xa7; 32]).unwrap();
+                assert_eq!(rig.fetch(&placed.buffer, placed.bias + 256, 32).unwrap(), [0xa7; 32]);
+            }
             // The title's views may change under the heap.
-            drop((placed, second));
             forget(base as usize, 8 * K);
             for view in views {
                 assert!(mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER) != 0, "the title's own view can be unmapped");
             }
             crate::inplace::views_gone(base as usize, 8 * K);
+            // Lists retaining the resources remain valid even after cache
+            // eviction and title unmapping; our independent alias survives.
+            assert_eq!(rig.fetch(&placed.buffer, placed.bias + 3 * K as u64, 256).unwrap(), [0x5a; 256]);
+            rig.store(&second.buffer, second.bias, &[0xcc; 32]).unwrap();
+            assert_eq!(rig.fetch(&second.buffer, second.bias, 32).unwrap(), [0xcc; 32]);
+            drop((placed, second));
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
+        }
         }
     }
 }

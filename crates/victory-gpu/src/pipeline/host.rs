@@ -620,6 +620,15 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[dxil(0).unwrap_or_default()], "");
+            if let Some(path) = std::env::var_os("VICTORY_PIPELINE_EXPORT_DIR") {
+                let path = std::path::PathBuf::from(path);
+                if let Err(error) = victory_core::ensure_outside_repo(&path) {
+                    tracing::warn!(%error, "pipeline export refused");
+                } else if std::fs::create_dir_all(&path).is_ok() {
+                    let _ = std::fs::write(path.join(format!("{name}.root")), &root_blob);
+                    let _ = std::fs::write(path.join(format!("{name}.dxil")), dxil(0).unwrap_or_default());
+                }
+            }
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.

@@ -1718,6 +1718,59 @@ mod tests {
 
     // ---- the passes against an interpreter, on random programs ----
 
+    #[test]
+    fn guarded_loop_join_preserves_writes_returns_and_exit_phis() {
+        for wanted in 0..12 {
+            let Kit { mut m, b, writes, .. } = kit();
+            let i32t = m.int(32);
+            let (header, latch, normal, abort) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+            let (zero, one, limit, target) = (m.i32(0), m.i32(1), m.i32(5), m.i32(wanted));
+            m.terminate(b, Term::Br(header));
+            let count = m.phi(header, i32t);
+            m.call(header, writes, vec![zero, count]);
+            let done = m.cmp(header, pred::EQ, count, target);
+            m.terminate(header, Term::CondBr(done, normal, latch));
+            let next = m.bin(latch, Bin::Add, count, one);
+            let within = m.cmp(latch, pred::IULT, next, limit);
+            m.terminate(latch, Term::CondBr(within, header, abort));
+            m.set_phi(count, vec![(zero, b), (next, latch)]);
+            let result = m.phi(normal, i32t);
+            m.set_phi(result, vec![(count, header)]);
+            m.call(normal, writes, vec![one, result]);
+            m.terminate(normal, Term::Ret);
+            m.terminate(abort, Term::Ret);
+            let original = run(&m, &[0]);
+            assert!(m.join_guarded_loop_exit(header, latch, abort));
+            assert_eq!(run(&m, &[0]), original, "exit at {wanted}");
+            m.optimise(DEFAULT);
+            assert_eq!(run(&m, &[0]), original, "optimized exit at {wanted}");
+        }
+    }
+
+    #[test]
+    fn guarded_loop_join_rejects_a_value_missing_on_the_abort_path() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (header, body, latch, normal, abort) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let input = m.call(b, reads, vec![zero, zero]);
+        let cond = m.cmp(b, pred::EQ, input, zero);
+        m.terminate(b, Term::Br(header));
+        // The direct path to latch never defines `value`.
+        m.terminate(header, Term::CondBr(cond, body, latch));
+        let value = m.bin(body, Bin::Add, input, one);
+        m.terminate(body, Term::CondBr(cond, normal, latch));
+        m.terminate(latch, Term::CondBr(cond, header, abort));
+        m.call(normal, writes, vec![zero, value]);
+        m.terminate(normal, Term::Ret);
+        m.terminate(abort, Term::Ret);
+        let expected: Vec<_> = [0, 1].map(|i| run(&m, &[i])).into();
+        assert!(!m.join_guarded_loop_exit(header, latch, abort));
+        for (i, original) in expected.iter().enumerate() {
+            assert_eq!(&run(&m, &[i as u32]), original);
+        }
+    }
+
     /// Runs `m` on `inputs`: the stores it makes, in order (and how it
     /// ended). Reads a value before its definition ran: a panic.
     fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {

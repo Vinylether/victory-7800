@@ -269,20 +269,64 @@ One final isolated trial enabled only VICTORY_PLACED_READS on the installed stab
 
 The normal stable game was resumed at 2026-12-03T14:57:23.456458+00:00 with the original executable and enhanced settings. All nine active save files matched the latest verified additive dual snapshot `user-progress-20261203-061710`, and `victory.toml` remained byte-identical. No test input was sent to the normal window. PORT_CONSTANTS and GPU keep-awake remain disabled.
 
+## Texture alias copies and shader timing follow-up
+
+A short command-timing diagnostic identified a large compute dispatch (about 2.7 ms per frame in the two motion-window groups), texture alias copies (about 1.3 ms), and a second compute dispatch (about 0.9 ms). Serial command timing changes scheduling and is not an FPS result. Shader containers, emitted DXIL, disassembly and raw timing logs remain outside the repository.
+
+A within-list alias-history candidate retained a separate snapshot and reused it through read-only state changes. Source or destination writes, restored writable bindings, changed source identity and new recordings invalidated reuse. Three focused history tests, release compilation, diagnostics checking and asset policy passed. Its isolated walking trial measured 53.97 displayed / 27.08 native fps, minimum five-second 46.4 and minimum one-second 42. All 64 title samples completed with no missed accumulated desktop frames. The change was archived outside the repository and withdrawn; it did not improve the stable reference.
+
+The W7800 supports relaxed format casting and ID3D12Device10. An isolated synthetic GPU probe created both 2D-array and 3D castable textures with multiple mip levels. It also uploaded a known packed shared-exponent colour, copied between matching integer-storage textures, sampled the destination in the original colour format and read back exactly (0.5, 0.25, 0.125, 1). Overwriting the producer after copying left that snapshot unchanged. This enables a separate alias snapshot with one texture copy instead of a texture-to-buffer-to-texture transfer; it does not require sharing writable storage between simultaneously bound views.
+
+The castable-snapshot candidate used R32_UINT storage with R9G9B9E5 sampling explicitly permitted at creation. Identical source and destination copy descriptions allowed a single whole-resource copy, retaining independent storage and the existing barriers and writable-source restoration. Unsupported devices or failed allocations kept the previous path. Explicit and implicit SRVs retained the title format, mip levels and array dimensions. Release compilation, diagnostics checking and asset policy passed, and the game log confirmed the direct-copy path was used. The isolated walking run nevertheless measured 53.27 displayed / 26.64 native fps, minimum five-second 46.2 and minimum one-second 44, with all 64 title samples and no missed accumulated desktop frames. It was archived and withdrawn without installation. Neither candidate established a performance gain. No screenshots were captured or viewed in these trials. The local release build now contains the rejected candidate and must not be installed as the stable binary.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
 
 The shipped profile enables 32 retirement shards and disables GPU keep-awake. Test input is disabled in the normal profile. The accepted resolution, Series X preset and runtime quality parameters are retained.
 
-The accepted quality reference uses native 1920×1080 rendering and output, Series X, runtime grass 1.25, LOD 1.5 and texture updates 12, with the PC FSR 3.1.6 provider and frame generation. The accepted executable SHA-256 is `889848585656bc884392a419fe471125a015c81c6c0567a069f1285126d8a736`. The user confirmed the corrected image and tree visibility.
+The accepted quality reference uses native 1920Ãƒâ€”1080 rendering and output, Series X, runtime grass 1.25, LOD 1.5 and texture updates 12, with the PC FSR 3.1.6 provider and frame generation. The accepted executable SHA-256 is `889848585656bc884392a419fe471125a015c81c6c0567a069f1285126d8a736`. The user confirmed the corrected image and tree visibility.
 
 The dynamic list-view descriptor fix passed both targeted tests on W7800, including the actual descriptor layout correction. The analog test controller passed expiry, focus-loss and malformed-input tests. The sharded retirement queue passed concurrent producers, completion ordering and exactly-once release tests. GPU completion numbering and the existing safety lag are unchanged.
 
-In two diagnostic samples of approximately 35,000 stacks each, retirement lock contention appeared in 2045 samples before sharding and 17 afterward. Scenes were not identical; this demonstrates removal of the targeted contention, not an FPS improvement percentage. The switch is optional (`VICTORY_RETIRE_SHARDS`, 1–32, default 1).
+In two diagnostic samples of approximately 35,000 stacks each, retirement lock contention appeared in 2045 samples before sharding and 17 afterward. Scenes were not identical; this demonstrates removal of the targeted contention, not an FPS improvement percentage. The switch is optional (`VICTORY_RETIRE_SHARDS`, 1Ã¢â‚¬â€œ32, default 1).
 
 During startup investigation, three launches with GPU keep-awake enabled lost the device, including the accepted executable. Disabling the pipeline library did not fix it. Subsequent launches with keep-awake disabled entered gameplay successfully. This implicates that path but does not establish the driver-level root cause.
 
 A 90-second road diagnostic with frame generation averaged about 33.2 desktop updates per second, with a minimum one-second bucket of 29. It included profiling and periods blocked by an obstacle, so it is excluded from driving acceptance. No 30 fps driving guarantee or deployment is claimed from it.
 
 Rollback: restore the previously backed-up executable and matching settings. The native quality and descriptor fix should remain. Setting `VICTORY_RETIRE_SHARDS=1` selects a single producer queue; the normal profile does not enable file-driven test input.
+
+
+## Windows xmem prototype (2026-12-03)
+
+The Windows VM can import a stable composite view through vkd3d-proton 3.1
+and VK_EXT_external_memory_host. A synthetic probe verified reversed 64 KiB
+pages, CPU-to-GPU reads, compute UAV writes visible without copyback, source
+address remapping before submission, and early closure of the original section
+handle. The new optional backend imported 193,986,560 bytes in the game. Three
+focused composite tests passed in the Windows VM.
+
+Two converter failures were addressed by preserving a single guarded-loop
+exit merge and giving unrelated loop guards independent return blocks. The
+standalone corrected samples passed SPIR-V validation and W7800 PSO creation.
+Two CPU interpreter tests passed, including normal/limited exits, write traces,
+exit phis, optimization, and rejection when values do not dominate both exits.
+The next game launch progressed to another compute PSO and then overflowed the
+converter stack, even with 32 MiB per worker. LLVM loop simplification made that
+standalone sample compile, but it still failed SPIR-V structural validation;
+that workaround was not integrated.
+
+All candidates used independent save copies, frame generation off, and the
+existing enhanced 1080p settings. No candidate reached the walking benchmark;
+menu/loading rates are excluded. There is no measured gameplay improvement or
+native 45 fps result. The shared-memory path is a default-off prototype with
+conservative per-list waits, not an installed optimization. See
+[Windows xmem](windows-xmem.md) for implementation and reproduction details.
+
+During local follow-up, the VM host rebooted outside the issued test commands.
+The previous boot journal shows an orderly system shutdown, but the initiating
+cause has not been established. The existing VM launcher restored the same
+W7800 passthrough and CPU scheduling. All nine current save files matched both
+protected snapshots after recovery. No normal executable or configuration was
+replaced, and no game test input was sent to normal gameplay.

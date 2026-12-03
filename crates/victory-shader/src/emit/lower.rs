@@ -405,6 +405,7 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    guarded_edges: Vec<(usize, usize, usize)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2109,6 +2110,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            guarded_edges: Vec::new(),
         }
     }
 
@@ -2809,6 +2811,11 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if std::env::var_os("VICTORY_WINDOWS_XMEM").is_some_and(|v| v == "1") {
+            for &(header, latch, abort) in &self.guarded_edges {
+                self.s.m.join_guarded_loop_exit(header, latch, abort);
+            }
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -13303,6 +13310,7 @@ impl<'a> Lower<'a> {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
+                self.guarded_edges.push((self.block[t].expect("reachable"), self.cur, abort));
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
@@ -13431,7 +13439,11 @@ impl<'a> Lower<'a> {
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
-        if let Some(a) = self.abort {
+        // vkd3d cannot structurize a shared early return across unrelated
+        // selections, even after each guarded loop has its own exit merge.
+        // Keep the discard/return behavior, but give each guard a local exit.
+        let local = std::env::var_os("VICTORY_WINDOWS_XMEM").is_some_and(|v| v == "1");
+        if let Some(a) = self.abort.filter(|_| !local) {
             return a;
         }
         let a = self.s.m.new_block();

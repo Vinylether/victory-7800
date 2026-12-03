@@ -111,6 +111,8 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Independent composite CPU views; released after the resource and heap.
+    pub(crate) mirror: Option<std::sync::Arc<crate::windows_xmem::Mirror>>,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +129,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, mirror: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -541,6 +543,55 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// Make a GPU mirror while the registry keeps the source sections alive.
+/// Consecutive virtual views need not have consecutive physical offsets.
+pub(crate) fn composite_mirror(at: usize, len: usize) -> Result<(usize, crate::windows_xmem::Mirror), String> {
+    let v = views();
+    let (first, segments) = composite_in(&v.views, at, len).ok_or("title range has holes or exceeds import limit")?;
+    crate::windows_xmem::Mirror::new(&segments).map(|m| (first, m))
+}
+
+fn composite_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Option<(usize, Vec<(usize, u64, usize)>)> {
+    const LIMIT: usize = 512 << 20;
+    let end = at.checked_add(len)?;
+    if len == 0 || len > LIMIT || !at.is_multiple_of(K64) || !len.is_multiple_of(K64) || end > 1usize << 32 {
+        return None;
+    }
+    if matches!(cover_in(views, at, len), Cover::None | Cover::Holes) { return None; }
+    let (&base, &(bytes, _, _)) = views.range(..=at).next_back()?;
+    let mut first = at;
+    let mut stop = end;
+    // Include neighbouring views where possible, so overlapping title
+    // buffers use one D3D12 resource and one set of resource barriers.
+    if end.checked_sub(base)? <= LIMIT { first = base; }
+    for (&a, &(n, _, _)) in views.range(..base).rev() {
+        if a.checked_add(n)? != first || stop.checked_sub(a)? > LIMIT { break; }
+        first = a;
+    }
+    if base.checked_add(bytes)? <= (1usize << 32) && base + bytes - first <= LIMIT { stop = stop.max(base + bytes); }
+    let (&last, &(n, _, _)) = views.range(..end).next_back()?;
+    if last.checked_add(n)? <= (1usize << 32) && last + n - first <= LIMIT { stop = stop.max(last + n); }
+    for (&a, &(n, _, _)) in views.range(stop..) {
+        if a != stop || a.checked_add(n)? > (1usize << 32) || a + n - first > LIMIT { break; }
+        stop = a + n;
+    }
+    let mut segments: Vec<(usize, u64, usize)> = Vec::new();
+    let mut cursor = first;
+    while cursor < stop {
+        let (&a, &(n, section, offset)) = views.range(..=cursor).next_back()?;
+        let size = (a.checked_add(n)?).min(stop).checked_sub(cursor)?;
+        let offset = offset.checked_add((cursor - a) as u64)?;
+        if size == 0 || !size.is_multiple_of(K64) || !offset.is_multiple_of(K64 as u64) { return None; }
+        if let Some(last) = segments.last_mut().filter(|last| last.0 == section && last.1 + last.2 as u64 == offset) {
+            last.2 += size;
+        } else {
+            segments.push((section, offset, size));
+        }
+        cursor += size;
+    }
+    Some((first, segments))
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one
@@ -1320,6 +1371,25 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn composite_layout_preserves_scattered_pages_and_coalesces_runs() {
+        let at = 10 * K64;
+        let mut map = BTreeMap::from([
+            (at, (K64, 7, (3 * K64) as u64)),
+            (at + K64, (K64, 8, 0)),
+            (at + 2 * K64, (K64, 8, K64 as u64)),
+            (at + 3 * K64, (K64, 7, 0)),
+        ]);
+        let (first, segments) = composite_in(&map, at + K64, K64).unwrap();
+        assert_eq!(first, at);
+        assert_eq!(segments, vec![(7, (3 * K64) as u64, K64), (8, 0, 2 * K64), (7, 0, K64)]);
+        map.remove(&(at + K64));
+        assert!(composite_in(&map, at, 4 * K64).is_none());
+        assert!(composite_in(&map, at + 1, K64).is_none());
+        assert!(composite_in(&map, at, 0).is_none());
+        assert!(composite_in(&map, usize::MAX - K64 + 1, K64).is_none());
+    }
 
     #[test]
     fn range_alias_scan_matches_page_lookup() {

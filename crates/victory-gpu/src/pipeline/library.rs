@@ -317,6 +317,9 @@ struct Call(u32, u64);
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
+    if std::env::var_os("VICTORY_PIPELINE_TRACE").is_some_and(|v| v == "1") {
+        tracing::warn!(thread, what, name, %label, "pipeline driver call");
+    }
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -326,6 +329,9 @@ fn call(what: &'static str, name: &str) -> Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
+        if std::env::var_os("VICTORY_PIPELINE_TRACE").is_some_and(|v| v == "1") {
+            tracing::warn!(thread = self.0, "pipeline driver return");
+        }
         CALLS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -608,6 +614,7 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
+        let _call = call("make", name);
         return create();
     };
     let began = std::time::Instant::now();

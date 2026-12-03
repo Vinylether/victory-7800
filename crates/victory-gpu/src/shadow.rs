@@ -110,6 +110,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    // Drop after buffer and heap. In-flight lists retain this via Arc<Shadow>.
+    mirror: Option<Arc<crate::windows_xmem::Mirror>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1258,7 +1260,7 @@ pub(crate) fn relay() -> bool {
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| !crate::port::synchronous() && std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
 }
 
 /// The submission being prepared (its number among those started): what
@@ -3891,6 +3893,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.mirror = placed.mirror;
         shadow
     }
 
@@ -3942,6 +3945,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            mirror: None,
         }
     }
 
@@ -3968,6 +3972,12 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // The synchronous experiment waits for the GPU and publishes
+            // invalidation for these bytes before preparing the next list.
+            if crate::port::synchronous() {
+                self.written.store(true, Ordering::Relaxed);
+                list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
+            }
             return;
         }
         // Write-combined title memory, which the title's CPU does not read

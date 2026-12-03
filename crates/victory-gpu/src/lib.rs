@@ -54,6 +54,8 @@ mod inplace;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod windows_xmem;
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;

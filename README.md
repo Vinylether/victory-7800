@@ -28,6 +28,7 @@ W7800 配置现在保持 `VICTORY_PORT_CONSTANTS=0`，这是场景切换 GPU 卡
 
 ## 验证和回退
 
+- [Windows xmem 实验移植](docs/windows-xmem.md)：已实现共享内存导入，尚有着色器兼容问题，默认关闭，未证明游戏帧率提升。
 - [优化和测量结果](docs/w7800-validation.md)
 - [源码来源与移植归因](docs/w7800-provenance.md)
 - [KVM 时钟与 NUMA](docs/w7800-kvm.md)

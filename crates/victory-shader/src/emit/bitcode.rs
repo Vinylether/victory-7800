@@ -229,6 +229,74 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Canonicalize a bounded loop without changing its limit or effects.
+    /// vkd3d's structurizer mishandles a normal loop exit beside a latch
+    /// that returns from the shader: it can produce an unterminated merge
+    /// and branches crossing constructs. Give both exits one merge first.
+    /// Only transform a single normal exit whose source dominates the
+    /// latch, so values used beyond that exit remain defined at the merge.
+    pub(crate) fn join_guarded_loop_exit(&mut self, header: usize, latch: usize, abort: usize) -> bool {
+        let Some(Term::CondBr(_, yes, no)) = self.blocks[latch].term else { return false };
+        if yes != header || no != abort || !self.blocks[abort].phis.is_empty() { return false; }
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for (from, block) in self.blocks.iter().enumerate() {
+            for &to in successors(block.term).iter() { preds[to].push(from); }
+        }
+        let mut inside = vec![false; self.blocks.len()];
+        inside[header] = true;
+        let mut work = vec![latch];
+        while let Some(b) = work.pop() {
+            if inside[b] { continue; }
+            inside[b] = true;
+            work.extend(preds[b].iter().copied());
+        }
+        // An irreducible cycle that includes the function entry is outside
+        // this narrow workaround. Do not infer a natural loop there.
+        if header != 0 && inside[0] { return false; }
+        let mut exits = Vec::new();
+        for (from, block) in self.blocks.iter().enumerate().filter(|(b, _)| inside[*b]) {
+            for &to in successors(block.term).iter() {
+                if !inside[to] && (from, to) != (latch, abort) { exits.push((from, to)); }
+            }
+        }
+        if exits.len() != 1 { return false; }
+        let (from, to) = exits[0];
+        if to == abort || from == latch { return false; }
+        // Is there a path from the header to the latch avoiding `from`?
+        // If so, values defined on the normal-exit path need extra phis,
+        // which this transformation deliberately does not attempt.
+        let mut seen = vec![false; self.blocks.len()];
+        let mut work = vec![header];
+        while let Some(b) = work.pop() {
+            if b == from || seen[b] { continue; }
+            if b == latch { return false; }
+            seen[b] = true;
+            work.extend(successors(self.blocks[b].term).iter().copied().filter(|&b| inside[b]));
+        }
+        let join = self.new_block();
+        let boolean = self.int(1);
+        let aborted = self.phi(join, boolean);
+        let (f, t) = (self.bool(false), self.bool(true));
+        self.set_phi(aborted, vec![(f, from), (t, latch)]);
+        self.terminate(join, Term::CondBr(aborted, abort, to));
+        let redirect = |term: &mut Option<Term>, old| match term {
+            Some(Term::Br(b)) => { if *b == old { *b = join; } }
+            Some(Term::CondBr(_, a, b)) => {
+                if *a == old { *a = join; }
+                if *b == old { *b = join; }
+            }
+            _ => {}
+        };
+        redirect(&mut self.blocks[from].term, to);
+        redirect(&mut self.blocks[latch].term, abort);
+        for &phi in &self.blocks[to].phis {
+            if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                for (_, predecessor) in incoming { if *predecessor == from { *predecessor = join; } }
+            }
+        }
+        true
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
