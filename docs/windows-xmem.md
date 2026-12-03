@@ -94,6 +94,15 @@ game launch imported 193,986,560 bytes. Textures and other allocations retain
 their existing paths. This is not a port of RADV's complete VRAM residency
 management; synchronization and host-memory bandwidth can outweigh copy savings.
 
+The recorded W7800 Windows Vulkan census exposes host-visible device-local
+memory, `VK_EXT_external_memory_host` and `VK_EXT_pageable_device_local_memory`,
+but not `VK_EXT_map_memory_placed`. The original port uses a private RADV alias
+ABI to map/migrate title pages at fixed CPU and GPU addresses. Merely selecting
+host-visible VRAM on Windows does not reproduce that mapping contract. This
+capability evidence rules out using that standard placed-map extension with
+the tested driver; it is not proof that every possible Windows driver route is
+impossible. The current prototype imports system-memory sections instead.
+
 The separate legacy `VICTORY_PORT_CONSTANTS` and `VICTORY_CARD_AWAKE` switches
 remain zero in the normal profile. Do not use the prototype as the stable build.
 
@@ -283,6 +292,25 @@ write publication/copyback, depending on scene/time. Moving completion alone
 and avoiding repeated alias scans do not solve the cost. Both switches remain
 experimental and disabled by default; neither was installed in the normal
 profile. No screenshot was taken or viewed in these two trials.
+
+A further experiment overlapped earlier read-only flights with preparation that
+did not write title memory. Every pending shader write, copyback, readback or
+completion publication retained the barrier, as did any new CPU copy or callback,
+regardless of virtual-address overlap. A CPU-only simulation of 7,776 sequences,
+including physical aliases, preserved serial observations and publication order.
+Release compilation, diagnostics checking and asset policy passed.
+
+The same enhanced FG-off 20-second walking trial measured 125.110 ms (7.99 FPS).
+In 19 coarse log intervals covering the sampled motion, 1,121 preparations
+overlapped readers while 13,749 retained barriers: about 7.5% avoided a wait.
+Those are submission counts, not milliseconds saved. Logged per-frame costs
+averaged 44.73 ms preparing, 56.35 ms waiting and 11.64 ms handling copyback/write
+publication. Cache and launch histories still differ, so these measurements do
+not isolate a causal slowdown. They do not establish an FPS gain either. The
+experiment was archived outside the repository and withdrawn; there is no
+defer mode `2` in the retained source. Normal gameplay and saves were restored.
+Further work needs to address the dominant writer dependencies or the memory
+backend, rather than assuming overlap of read-only batches will reach 45 FPS.
 
 The normal installed renderer remains faster than both shared candidates. Do not interpret loading FPS
 as gameplay FPS or install this experimental runtime into the normal profile.
