@@ -247,6 +247,28 @@ The final candidate gave refresh ranges of at least 1 MiB individual claims, ord
 
 During the pause the user advanced the normal save to SARC0015/v265 at 2026-12-03T13:40:35Z. Before resumed testing, an additive dual snapshot was verified at user-progress-20261203-054417, and all nine save files were checked again afterward. The stable executable remains e72532085b8b5f120295142d655262f68167e963dd467b4dd1d1a425d2192404. Walking 60 fps and sustained driving 30 fps remain unfinished.
 
+## Exact write parts and asynchronous frame generation
+
+Two more isolated walking trials retained the enhanced native-1080p profile and the same 30..63-second measurement window. Both collected all 64 title samples with no missed accumulated desktop frames. No screenshots were taken or viewed. The stable post-reboot reference is 54.36 displayed / 27.30 native fps; an earlier stable run reached 55.30 / 27.70.
+
+| Trial | Display average | Native average | Lowest 5-second average | Lowest 1-second bucket |
+| --- | ---: | ---: | ---: | ---: |
+| Exact 4 KiB parts for known writes and aliases | 54.42 | 27.23 | 48.6 | 46 |
+| Asynchronous FSR frame generation with buffered HUDless inputs | 55.24 | 27.68 | 49.4 | 48 |
+
+Neither establishes a gain over the stable release, so both patches were archived outside the repository and withdrawn. The write candidate narrowed known writes and alias notifications to their intersecting 4 KiB parts while preserving older whole-page history and descriptor remap notifications. Forty-two watch tests passed, including unaligned writes, cross-block ranges, reverse alias writes and history retention. An initial fixture failure was corrected by using a private MEM_WRITE_WATCH allocation to obtain a kept kernel answer; guarded views alone do not provide one.
+
+The FSR candidate enabled the SDK's asynchronous context flag and compute-queue workload setting together. Dedicated HUDless snapshots alternated by presented frame, independently of the title's HUD-copy count, and survived until the SDK's outstanding presents completed. Snapshot allocation failure fell back to the graphics queue. Three tests passed, including a WARP readback test that changed the source between frames, checked both retained outputs and verified reuse of only the older slot. Release builds, diagnostics checks, asset policy and diff checks passed for both source candidates. The normal executable and FSR scheduling setting were not replaced.
+
+Read-only AMD ADL samples during the FSR trial's measurement window reported 95.76% average graphics activity, 2,844.5 MHz average core clock, 2,238 MHz memory clock, 61 C average hotspot and 226.2 W average board power (33 samples). These describe that candidate's walking run, not the stable release. A host query confirmed PCIe 16 GT/s x16. No clock or voltage tuning was performed. An exact-hash shader compiler trial unrolled only the final 63 combine steps; the isolated W7800 microbenchmark showed negligible differences (18.14 versus 18.11 ms for 400 passes over 500 pieces). It was not installed or given another gameplay trial.
+
+A separate diagnostics build of the stable source recorded two three-frame timelines at 115 and 130 seconds after launch. Submission timestamps occupied 64.4% and 78.4% of the marked windows; the longest individual stamped submissions took 11.06 and 9.86 ms. The causal reports also show CPU refresh, write-watch, landing and title-thread work. This does not isolate individual shader costs or establish one permanent bottleneck. The first frame interval is a recording-boundary artifact, and events continue through a 250 ms closing grace period. Timeline frame averages are not gameplay FPS results. The raw traces and their bounded-window summary are archived outside the repository.
+
+One final isolated trial enabled only VICTORY_PLACED_READS on the installed stable binary. It forwards eligible constant fills behind placed copies to the copy's original GPU source, using the existing ordering checks. It measured 53.15 displayed / 26.59 native fps, with minimum five-second and one-second output of 47.6 and 43 fps. All 64 title samples completed without missed accumulated desktop frames. This setting was rejected and remains absent from normal gameplay. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
+
+The normal stable game was resumed at 2026-12-03T14:57:23.456458+00:00 with the original executable and enhanced settings. All nine active save files matched the latest verified additive dual snapshot `user-progress-20261203-061710`, and `victory.toml` remained byte-identical. No test input was sent to the normal window. PORT_CONSTANTS and GPU keep-awake remain disabled.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
