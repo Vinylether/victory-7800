@@ -130,6 +130,14 @@ Release compilation, diagnostics checking, two retirement lifetime/concurrency t
 
 Setting the title rate to 60 on this same stable candidate measured 55.88 displayed / 28.07 native fps, minimum five-second average 50.2 fps and minimum one-second bucket 48 fps, with no missed desktop frames. This small difference did not establish attainment of 60 fps or justify changing the normal title-rate setting, which remains unchanged.
 
+The ordinary retirement-counter release was installed while preserving the current stable settings and active save path byte for byte. The nine latest save files matched their protected snapshot before and after installation. Its executable SHA-256 is `e72532085b8b5f120295142d655262f68167e963dd467b4dd1d1a425d2192404`. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
+A subsequent 12-second profile of this stable configuration, with the guest hypervisor off, found 51 of 548 submit-thread samples in write-query completion, 47 waiting for front refresh batches, 18 waiting for fallback refresh batches, 24 in safe vector copying, and 17 in upload copying. Recording-thread hot spots no longer included the removed retirement counter. This short profile identifies remaining work; it is not a frame-rate comparison against the earlier profile.
+
+Enabling only `VICTORY_WINDOWS_BAR_MB=1024` selected a supported GPU-upload heap path on W7800, but measured 53.85 displayed / 26.85 native fps, minimum five-second average 47.8 fps and minimum one-second bucket 46 fps, with 64 title samples and no missed desktop frames. It was rejected; normal settings retain the original memory-copy path.
+
+Allowing refresh workers and their caller to spin for up to 50 microseconds before sleeping (`VICTORY_WIDE_SPIN=50`, with `VICTORY_PASSES_HOT=0`) measured 54.82 displayed / 27.32 native fps, minimum five-second average 48.2 fps and minimum one-second bucket 45 fps. All 64 title samples were recorded without missed desktop frames. This also failed to improve the selected result and was not installed.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
