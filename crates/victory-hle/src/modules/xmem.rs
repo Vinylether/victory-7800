@@ -1145,8 +1145,12 @@ pub(crate) fn lift_thread() {
 
 /// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
 /// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// The separate synchronous Windows experiment also needs the arrangement
+/// for native D3D12 imports, without enabling the legacy asynchronous port.
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(||
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1")
+        || std::env::var_os("VICTORY_WINDOWS_XMEM").is_some_and(|v| v == "native"));
     *ON
 }
 

@@ -325,7 +325,8 @@ walking test, mostly around 2 fps with compilation still in progress. A second
 fresh-seed diagnostic walk averaged 232.625 ms over 20 caption samples
 (approximately 4.30 fps), with later warmer idle intervals around 7–8 fps.
 These intervals are not comparable speedup measurements. A separate restart
-failed with a null write in title code while loading; the cause is unresolved.
+failed with a null write in title code while loading; the subsequent diagnosis
+and runtime fix are described below.
 
 Follow-up opt-in changes bind aligned shared table CBVs without scratch fills
 and group lists that cannot publish title-memory writes before the next list's
@@ -347,3 +348,56 @@ cause has not been established. The existing VM launcher restored the same
 W7800 passthrough and CPU scheduling. All nine current save files matched both
 protected snapshots after recovery. No normal executable or configuration was
 replaced, and no game test input was sent to normal gameplay.
+
+### Windows runtime budget lock and native shared import
+
+The loading null write was the title watchdog's deliberate termination after
+vkd3d-proton stopped submitting. The same failure reproduced with xmem off.
+Stack sampling resolved the stall to upload allocation's ReBAR budget lock.
+In the pinned runtime, failed budgeted allocation candidates released the lock,
+then accounting cleanup released it again. The local fix reacquires it before
+that cleanup when allocation failed; successful allocation accounting is unchanged.
+
+A standalone VM reproducer hung on allocation 12 after holding 3072 MiB with
+the original DLL (20-second watchdog, exit 124). Both disabling ReBAR uploads
+and the corrected DLL passed all sixteen 256 MiB allocations, content checks
+and resource release. The patch script validates exact before/after source
+hashes and is idempotent. The source-only reproducer and patch are in
+`scripts/windows-upload-budget-probe.cpp` and `scripts/patch-vkd3d-budget.ps1`.
+No game shaders or third-party runtime binaries are included in Git.
+
+The corrected runtime then completed an xmem/CBV/batching walking trial without
+the watchdog. Short caption measurements below all have frame generation off
+and retain enhanced 1920x1080, Series X, grass 1.25, LOD 1.5 and texture updates
+12. Sampling starts after the route's initial three-second reverse movement.
+
+| Path | Seconds | Mean ms | Native fps |
+| --- | ---: | ---: | ---: |
+| Installed stable native D3D12, FG off | 30 | 38.893 | 25.71 |
+| Patched Vulkan runtime, xmem off | 20 | 242.825 | 4.12 |
+| Patched Vulkan runtime, xmem/CBV/batching on | 20 | 107.080 | 9.34 |
+| Dependency-aware shared batching experiment | 20 | 564.185 | 1.77 |
+| Native D3D12 shared-memory mode after host recovery | 20 | 113.500 | 8.81 |
+
+Different cache and seed histories prevent interpreting these figures as
+controlled improvement percentages. The dependency-aware candidate reduced
+one observed 21-list submission to nine waits, preserved CPU/GPU ordering in
+6,561 modeled sequences, and passed alias-boundary checks and both release
+and diagnostics compilation. It did not improve gameplay and was withdrawn;
+its source remains outside this repository. No screenshots were viewed.
+
+An alternative `VICTORY_WINDOWS_XMEM=native` mode reuses the existing arrangement
+of never-committed low graphics pages before their first mapping. This makes
+the shared mirror one contiguous section view, accepted by Windows D3D12
+without Vulkan. The VM game launch rearranged 2,944 fresh slices, refused no
+used slices, and imported 193,986,560 bytes. The synchronous backend, one
+resource per region, mirror lifetime, invalidations, and default-off status
+are retained. `VICTORY_PORT_CONSTANTS` remains zero. A host reboot outside the
+issued commands interrupted the first launch; the previous journal records an
+orderly reboot, but its initiating cause is unknown. The original VM, console
+login and display mode were restored. A new isolated seed completed the native
+trial above, with D3D12, D3D12Core and DXGI verified as the System32 modules.
+This establishes a functional native import and completed gameplay, but no
+performance gain or image-correctness result. The experimental mode is not
+installed in the normal profile. All nine active saves matched both protected
+snapshots after host recovery.

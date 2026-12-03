@@ -4,13 +4,26 @@ This is an experimental Windows port of the shared-memory approach described
 by [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem). It is disabled by
 default. It now reaches a walking scene, but **has not demonstrated an FPS gain**.
 The tested development runtime resolves the three isolated shader conversion
-failures. Performance and repeatable scene loading remain unfinished.
+failures. A subsequent upload-budget deadlock fix permits another complete
+walking test. A native D3D12 mode also imports the shared heap and reaches
+gameplay without Vulkan. Both remain far below the installed renderer.
 
 ## Memory path
 
-Native AMD D3D12 did not accept a composite allocation made from separate
-section views. In the Windows W7800 VM, vkd3d-proton imports those views
-using Vulkan `VK_EXT_external_memory_host` (host alignment: 4096 bytes).
+Native AMD D3D12 does not accept a composite allocation made from separate
+section views. Two experimental modes address this differently:
+
+- `VICTORY_WINDOWS_XMEM=native` enables the existing physical-page arrangement
+  before the title first maps its low graphics heap. Only fresh, uncommitted
+  slices of the same section are exchanged; used pages retain their backing.
+  Consecutive section offsets then form one mirror view that Windows D3D12
+  accepts directly. A W7800 VM launch imported 193,986,560 bytes this way,
+  without replacement D3D12/DXGI libraries. Later scattered ranges can still
+  fall back to copies. This mode retains the synchronous shared backend and
+  does not enable the legacy asynchronous `VICTORY_PORT_CONSTANTS` path.
+- `VICTORY_WINDOWS_XMEM=1` preserves scattered physical layouts and uses
+  vkd3d-proton with Vulkan `VK_EXT_external_memory_host` (host alignment:
+  4096 bytes). This is required for the general composite import below.
 
 `VICTORY_WINDOWS_XMEM=1` selects a separate backend:
 
@@ -52,15 +65,16 @@ remain zero in the normal profile. Do not use the prototype as the stable build.
 ## Isolated setup
 
 Build `cargo build --locked --release -p victory`. Copy the executable into a
-separate candidate directory in the Windows game VM, with these x64
-libraries beside it:
+separate candidate directory in the Windows game VM. For `native`, use the
+system D3D12/DXGI runtime, with no replacement DLLs beside the executable.
+For mode `1`, place these x64 libraries beside it:
 
 - The pinned vkd3d-proton development build below: `d3d12.dll`, `d3d12core.dll`.
 - DXVK 3.2: `dxgi.dll`.
 
 Use a disposable save copy and a private pipeline cache and Vulkan driver cache.
 Never point the experiment at normal gameplay saves. Set
-`VICTORY_WINDOWS_XMEM=1`, `VICTORY_PORT_CONSTANTS=0`, `VICTORY_CARD_AWAKE=0`,
+`VICTORY_WINDOWS_XMEM=native` or `1`, `VICTORY_PORT_CONSTANTS=0`, `VICTORY_CARD_AWAKE=0`,
 `VICTORY_FSR_FRAMEGEN=0`, and `RUST_MIN_STACK=33554432`.
 Setting `VICTORY_PIPELINE_BOOK=0` alone does not isolate the native pipeline
 library: the candidate needs its own `cache/pipelines` directory.
@@ -71,7 +85,7 @@ CPU-only compiler tests and SPIR-V validation do not run the game or use a GPU.
 ## Tested development runtime
 
 The working shader converter is newer than official vkd3d-proton 3.1. Tested
-source revisions (upstream sources built without code changes):
+source revisions (apply the budget-lock fix below before building):
 
 | Component | Commit |
 | --- | --- |
@@ -86,6 +100,7 @@ dxil-spirv needs `subprojects/dxbc-spirv` and `third_party/spirv-headers`.
 Build in an x64 MSVC environment with Meson, Ninja, glslang and widl on PATH:
 
 ```text
+powershell -ExecutionPolicy Bypass -File scripts\patch-vkd3d-budget.ps1 -SourceRoot <vkd3d-proton-directory>
 set CC=cl
 set CXX=cl
 meson setup build vkd3d-proton --buildtype release -Db_vscrt=mt -Denable_tests=false -Denable_extras=false --backend ninja
@@ -97,10 +112,49 @@ The tested build used MSVC 14.44.35207, static CRT, and MSYS2 UCRT64 widl
 
 ```text
 d3d12.dll      205d20e255a81f2c51ba5571a548294384325911ab62c75a772a473b32e93751
-d3d12core.dll  3db3b27b5bf0d220dc2a568135fe7e0e2689a6ad25bfd929bfa721c9ccdb6ede
+d3d12core.dll  e06ee0e0315183d967a181ab3e424143549cb2e785d680673324cb7be9c0557b
 ```
 
+The original unpatched core hash was
+`3db3b27b5bf0d220dc2a568135fe7e0e2689a6ad25bfd929bfa721c9ccdb6ede`.
 DLLs and third-party build trees are not committed here.
+
+## Upload-budget deadlock fix
+
+The scene-loading null write was the title's deliberate watchdog termination.
+The same failure occurred with xmem disabled. CPU stack sampling identified
+`vkd3d_try_allocate_device_memory` waiting for its budget lock while creating
+an upload buffer. Relinking with a linker map left the entire code section
+byte-identical, allowing those stack addresses to be resolved without guessing.
+
+In the pinned upstream source, exhausted or failed ReBAR allocation candidates
+release the budget lock. The accounting cleanup then assumes a budgeted
+attempt still owns it, and releases it a second time. On Windows this corrupts
+the SRW lock state; a later allocation waits indefinitely. The patch reacquires
+the lock on failed attempts before accounting cleanup releases it. Successful
+budgeted allocations retain the existing path and budget accounting.
+
+`scripts/patch-vkd3d-budget.ps1` checks the exact source hashes and is idempotent.
+The synthetic reproducer is `scripts/windows-upload-budget-probe.cpp`:
+
+```text
+cl /O2 /EHsc /MT scripts\windows-upload-budget-probe.cpp /Fe:target\windows-upload-budget-probe.exe
+```
+
+Copy the probe beside the runtime DLLs in the Windows VM, then set
+`VICTORY_WINDOWS_XMEM_TEST=1` and run it there. It allocates sixteen 256 MiB
+upload buffers, checks their contents and releases them, with a 20-second
+process timeout. On the W7800 VM:
+
+| Runtime | Result |
+| --- | --- |
+| Original core | Hangs starting allocation 12, with 3072 MiB already held; exit 124 |
+| Original core, `VKD3D_CONFIG=no_upload_hvv` | PASS |
+| Patched core, default memory selection | 4096 MiB allocated; content and release checks PASS |
+
+The probe contains no game data or shaders. Disabling ReBAR uploads was used
+only to isolate the failure; the patched candidate retains them. The patch
+targets vkd3d-proton, an LGPL-2.1-or-later project, and preserves its notices.
 
 ## Evidence and remaining work
 
@@ -149,11 +203,34 @@ caption samples averaged 232.625 ms (approximately 4.30 fps); later, warmer idle
 scene intervals were about 7–8 fps. These are separate measurements, not a
 controlled speedup. Around those warmer intervals, CPU preparation took about
 40 ms/frame and submission waits 60–80 ms/frame. One intervening restart failed
-in title code with a null-pointer write during loading; its cause is unknown.
+in title code with a watchdog null write during loading.
 The combined batching/direct-CBV candidate reproduced that loading exception
 both with diagnostic timing enabled and disabled. Neither attempt reached a
 walking measurement, so no performance benefit is established for these flags.
-The normal installed renderer remains faster. Do not interpret loading FPS
+With the budget-lock fix, the combined candidate completed a fresh 20-second
+walking trial: 107.08 ms average caption time, approximately 9.34 native fps,
+with frame generation off. This establishes a completed trial, not a controlled
+improvement percentage: shader-cache state and the earlier profiling differ.
+An FG-off native D3D12 baseline measured 38.893 ms (25.71 fps) over 30 seconds
+of walking. The patched Vulkan runtime with xmem disabled completed 20 seconds
+at 242.825 ms (4.12 fps). These are short caption-based measurements with
+different cache/seed histories, not a controlled speedup ratio. They show that
+the translation path itself needs attention, beyond the shared-memory waits.
+
+A dependency-aware grouping experiment reduced one observed 21-list batch
+to nine waits. CPU observation/order simulations and alias-boundary checks
+passed, but the 20-second walking result was 564.185 ms (1.77 fps). Its source
+was archived outside the repository and withdrawn; there is no batch mode `2`.
+
+The native shared-memory mode subsequently completed 20 seconds of walking
+at 113.5 ms (8.81 fps), with the same enhanced settings and frame generation
+off. Its D3D12, D3D12Core and DXGI modules were all verified under Windows
+System32. The first native launch had been interrupted by an external host
+reboot before gameplay; the completed run used a new seed after restoring the
+VM and console login. There is no demonstrated native-backend performance
+gain, and no visual correctness claim from these screenshot-free tests.
+
+The normal installed renderer remains faster than both shared candidates. Do not interpret loading FPS
 as gameplay FPS or install this experimental runtime into the normal profile.
 
 For local diagnosis, `VICTORY_PIPELINE_TRACE=1` records driver call/return pairs;
@@ -161,7 +238,8 @@ For local diagnosis, `VICTORY_PIPELINE_TRACE=1` records driver call/return pairs
 Exports are refused inside this repository. All game-derived shader files,
 disassembly, driver caches, screenshots and dumps must stay outside Git.
 
-Next: isolate the intermittent title-code loading failure, then measure batching
-and direct CBVs, distinguish Vulkan backend cost from shared-memory bandwidth
-cost, and reduce synchronization without losing CPU/GPU ordering. There is no
-native 45 fps result yet.
+Next: reduce shared-memory synchronization without losing CPU/GPU ordering.
+Simply removing Vulkan did not establish a gain. Any trial targeting more than
+30 native fps must also revisit the title's frame limiter once rendering cost
+is low enough; the earlier 60 Hz title-rate trial did not improve the stable
+renderer. There is no native 45 fps result yet.

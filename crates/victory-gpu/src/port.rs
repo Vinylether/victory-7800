@@ -228,7 +228,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             return Err((4, "composite mirror contains uncommitted pages".to_owned()));
         }
         let heap = crate::inplace::open(device, crate::inplace::From::Part(mirror.address, mirror.bytes))
-            .map_err(|e| (5, format!("composite host import refused (vkd3d required): {e}")))?;
+            .map_err(|e| (5, format!("host import refused (scattered views require vkd3d): {e}")))?;
         tracing::info!(start = format_args!("{first:#x}"), bytes = mirror.bytes,
             view = format_args!("{:#x}", mirror.address), "Windows xmem: composite mirror imported");
         return Ok(Region { start: first as u64, end: (first + mirror.bytes) as u64,

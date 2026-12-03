@@ -1,6 +1,9 @@
 //! Windows host-pointer import backend for the xmem approach.
 //!
 //! vkd3d-proton imports these views through VK_EXT_external_memory_host.
+//! The native experiment instead arranges unused physical pages before
+//! their first mapping, allowing a single contiguous section view to be
+//! imported by Windows D3D12 without the Vulkan translation layer.
 //! Each generation owns independent CPU views: changing the title's views
 //! never changes a live GPU import. Shadows retain the generation until the
 //! command lists using it are retired. No Linux/RADV private API is needed.
@@ -9,7 +12,7 @@ use windows_sys::Win32::System::{Memory as mem, Threading::GetCurrentProcess};
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM").is_some_and(|v| v == "1" || v == "native"))
 }
 
 struct View {
