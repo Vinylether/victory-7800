@@ -197,6 +197,25 @@ A read-only check of the running QEMU process confirmed 65,612.65 MiB on host NU
 
 The normal stable game was resumed at 2026-12-03T12:10:05Z with the original executable and configuration. Its nine active save files matched the protected dual snapshot. PORT_CONSTANTS remains disabled; neither these trials nor the source review establishes a fix for the earlier scene-transition hang. Walking 60 fps and sustained driving 30 fps remain unfinished.
 
+## Clean-range queries, refresh granularity and FSR waiting
+
+Four more short walking trials kept enhanced native 1920x1080, Series X, grass 1.25, LOD 1.5, texture updates 12, FSR 3.1.6 frame generation, PORT_CONSTANTS=0 and Hyper-V/VBS off. Each used an independent seed, the same 30..63-second measurement window, 1080p/120 Hz, no screenshots or stack sampling, all 64 title samples and no missed accumulated desktop frames. The stable post-reboot reference remains 54.36 displayed / 27.30 native fps, with a 48.8 fps minimum five-second average.
+
+| Trial | Display average | Native average | Lowest 5-second average | Lowest 1-second bucket |
+| --- | ---: | ---: | ---: | ---: |
+| Twelve refresh helpers | 54.30 | 27.06 | 48.8 | 43 |
+| Probe for clean write-watch ranges before resetting | 52.21 | 26.08 | 47.4 | 40 |
+| At most eight refresh items per claim | 53.97 | 26.81 | 46.8 | 46 |
+| FSR hybrid sleep and fence waits | 53.55 | 26.65 | 49.2 | 43 |
+
+None demonstrated an improvement over the stable release, so all four were rejected. Twelve refresh helpers changed only the worker count on the installed executable. The clean-query candidate first called GetWriteWatch without RESET; when any page was dirty, it repeated the full query with RESET and published that second answer, preserving writes arriving between the calls. Forty-two watch tests passed, including consecutive clean/dirty rounds with multiple writers and nonwatched-memory fallback. Its extra query did not improve gameplay.
+
+The refresh candidate reduced the maximum items per claim from 32 to eight in both front and fallback refresh batches. The completion and memory-ordering paths were unchanged; seven existing worker tests passed, with one benchmark ignored. Both source candidates passed release compilation, diagnostics checking, asset policy and diff checks. Their patches were archived outside the repository and withdrawn. The FSR trial used the SDK's hybrid spin/sleep and fence-wait tuning on the stable executable; the SDK returned success (code 0), but gameplay did not improve.
+
+The old shared-memory path remains disabled. A source audit found that placed GPU writes are absent from flight write tracking and that CPU read ordering within a submission and invalidation after completion need dedicated handling. Overlapping placed buffers are another unresolved issue. These findings do not prove the cause of the earlier scene-transition hang and are not a fix. A single dependency change is insufficient to justify re-enabling the path.
+
+A fresh additive dual save snapshot was verified before testing (`user-progress-20261203-042453`). The normal stable game was resumed at 2026-12-03T12:44:48Z, with the original executable and configuration. All nine active save files still matched that snapshot after resumption. No test input was sent to the normal window. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
