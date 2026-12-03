@@ -2122,6 +2122,10 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n <= 1 {
+        for i in 0..n { work(i); }
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -2157,6 +2161,11 @@ pub(crate) fn wide_chunks(
     let chunk = second_n.div_ceil(4 * capacity).max(1).min(chunk.max(1));
     let jobs_needed = first_n + second_n.div_ceil(chunk);
     if jobs_needed == 0 {
+        return;
+    }
+    if jobs_needed == 1 {
+        if first_n != 0 { first(0); }
+        if second_n != 0 { second(0, second_n); }
         return;
     }
     let next_first = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -737,19 +737,20 @@ pub(crate) fn first() -> bool {
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<std::sync::atomic::AtomicU32>);
+pub(crate) struct AskedFirst(Option<std::sync::Arc<std::sync::atomic::AtomicU32>>);
 
 impl AskedFirst {
     /// Until that asking is made (or has given up: [`ask_more`] finds out).
     pub(crate) fn wait(self) {
+        let Some(done) = self.0 else { return };
         let pending = 0u32;
-        while self.0.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        while done.load(std::sync::atomic::Ordering::Acquire) == 0 {
             // SAFETY: a stable aligned atomic word held by our Arc. Windows
             // compares it with `pending` before sleeping, so a completion
             // between the load above and this call cannot lose its wake.
             unsafe {
                 windows_sys::Win32::System::Threading::WaitOnAddress(
-                    self.0.as_ptr().cast(),
+                    done.as_ptr().cast(),
                     (&raw const pending).cast(),
                     size_of::<u32>(),
                     u32::MAX,
@@ -768,6 +769,12 @@ fn first_done(done: &std::sync::atomic::AtomicU32) {
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
 /// here and now if there is no such thread.
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    if ranges.iter().all(|&(from, to)| from >= to) {
+        // Expire the previous answer even when there is no new work.
+        // Completing here needs no helper, allocation or notification.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        return AskedFirst(None);
+    }
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -804,7 +811,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
         }
         None => job(),
     }
-    AskedFirst(done)
+    AskedFirst(Some(done))
 }
 
 /// After [`ask_first`] was waited for: asks about what of `ranges` the
@@ -4279,7 +4286,7 @@ mod tests {
                 // Waiting on another thread is supported, with no
                 // dependency on the thread that created AskedFirst.
                 let waiter = std::thread::spawn(move || {
-                    AskedFirst(waiting).wait();
+                    AskedFirst(Some(waiting)).wait();
                     assert_eq!(read.load(Ordering::Relaxed), round);
                 });
                 if !early {
@@ -4290,6 +4297,24 @@ mod tests {
                 waiter.join().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn empty_asking_expires_the_previous_answer_without_queueing() {
+        // A stale answer must not remain published when the next
+        // submission has no ranges and completes without the helper.
+        // SAFETY: a fresh allocation owned by this test.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        ask_once(&[(p, p + PAGE)]);
+        assert!(kept());
+        let empty = ask_first(Vec::new());
+        assert!(empty.0.is_none());
+        empty.wait();
+        assert!(!kept());
+        assert!(journal().ahead.is_empty());
+        // SAFETY: the test's allocation, no asking still running.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
