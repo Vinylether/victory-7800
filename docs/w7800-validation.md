@@ -138,6 +138,26 @@ Enabling only `VICTORY_WINDOWS_BAR_MB=1024` selected a supported GPU-upload heap
 
 Allowing refresh workers and their caller to spin for up to 50 microseconds before sleeping (`VICTORY_WIDE_SPIN=50`, with `VICTORY_PASSES_HOT=0`) measured 54.82 displayed / 27.32 native fps, minimum five-second average 48.2 fps and minimum one-second bucket 45 fps. All 64 title samples were recorded without missed desktop frames. This also failed to improve the selected result and was not installed.
 
+## Refresh completion, descriptor and upload follow-up
+
+These short walking trials keep the installed enhanced native-1080p profile, Series X, FSR 3.1.6 frame generation, PORT_CONSTANTS=0 and the authorized guest Hyper-V/VBS shutdown. Each completed run collected all 64 title samples and missed no accumulated desktop frames, using independent save copies without screenshots or stack profiling. Small differences do not establish a causal gain or sustained 60 fps.
+
+| Trial | Display average | Native average | Lowest 5-second average | Lowest 1-second bucket | Decision |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Installed stable release | 55.30 | 27.70 | 49.2 | 48 | Retained |
+| Return after all refresh work is claimed and completed | 53.36 | 26.74 | 48.0 | 44 | Withdrawn |
+| Separate L3 groups for submission and recording | 42.33 | 21.18 | 38.0 | 35 | Rejected |
+| Optional descriptor diagnostic counters | 54.00 | 27.06 | 47.0 | 44 | Withdrawn |
+| Skip redundant atomic updates of texture bounds | 53.30 | 26.55 | 46.8 | 45 | Withdrawn |
+| Streaming stores for write-combined upload memory | 54.33 | 27.04 | 47.4 | 45 | Withdrawn |
+| Two refresh helpers on the stable configuration | 50.88 | 25.51 | 45.8 | 45 | Rejected |
+
+The refresh experiment avoided waiting for queued helpers that could only find exhausted tickets, while retaining completion waits for active callbacks. Nine pool tests passed, with one benchmark ignored. The diagnostic-counter candidate made nine groups of observational counters follow the existing telemetry switch; both the counter-work test and descriptor-reread test passed with telemetry enabled and disabled. The monotonic-bound candidate passed 53 existing descriptor tests. The upload candidate reused the aligned AVX2 loop, retaining copy ranges, task completion and per-worker store fences; its two existing tests passed for misalignment, tails, canaries and task coverage. Every source candidate passed release compilation and diagnostics checking, was archived outside the repository, and was withdrawn without replacing the installed executable.
+
+The affinity trial put submission/refresh helpers on guest CPUs 0-7 and recording workers on 8-15, leaving title and other threads eligible for all 32 CPUs. QEMU affinity and host L3 topology confirmed two distinct eight-core L3 groups. Identification first stopped before any changes because the script incorrectly required HRESULT zero; accepting all nonnegative success values fixed it. This caused a longer idle warmup before the completed motion test. Its process-only affinities ended when the isolated game exited; host pinning was unchanged.
+
+Reducing only the refresh pool from eight helpers to two on the installed stable binary also failed to improve the result. The normal configuration retains eight refresh helpers, all 32 process CPUs and its original copy paths. The nine latest user-save files still matched the protected backups. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
