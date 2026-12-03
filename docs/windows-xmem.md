@@ -453,6 +453,49 @@ difference to this change alone. The guarded primitive remains opt-in for
 further backend work; it was not installed in the normal game. All three trials
 in this continuation were screenshot-free and used independent save copies.
 
+### Withdrawn private-copy batching
+
+Two further native candidates tried to remove waits for CPU copies whose
+destinations were outside the imported memory. Both used per-region mapping
+epochs, including notification before physical alias creation and section
+handle reuse. Whole-import uniqueness was cached by epoch. GPU reads as well
+as writes required a current import proof, and ordinary writeback/completion
+publications retained group boundaries. CPU-only ordering simulations and
+physical-alias/ABA checks, release builds and diagnostics checking passed.
+
+The first candidate required CPU destinations above 4 GiB. The second used
+the actual imported envelope, protected earlier buffer/texture/staging reads
+from later CPU overwrites, and separately monitored private destinations
+through preparation. Its 32,768-sequence test modeled mutable private GPU
+inputs instead of assuming every CPU snapshot was independent. In both trials
+the new private-copy path admitted zero operations, so the game did not
+exercise that relaxation of ordering.
+
+| Candidate | Mean caption ms | Native FPS | Lists/group |
+| --- | ---: | ---: | ---: |
+| Above-4-GiB destinations | 128.420 | 7.79 | 1.307 |
+| Actual import envelope and prior-read checks | 121.550 | 8.23 | 1.318 |
+
+Each used the same enhanced settings, FG off and a 20-second independent-seed
+walking sample. In the second trial's 19 sampled log intervals, 8,944 repeated
+copy classifications were refused by the mapping proof, zero by the shared
+envelope and zero by descriptor overlap. Mapping refusal includes missing
+registry coverage, multiple aliases, non-contiguous sections, busy mapping
+locks or invalidated proofs; these counters do not distinguish them. There
+was no preparation-proof abort. Coarse frame averages were 44.14 ms preparing,
+52.20 ms waiting and 10.06 ms handling copyback/publications. Neither trial
+establishes an FPS gain; launch/cache histories differ. Both were archived
+outside the repository and withdrawn, including experimental batch mode `4`.
+
+A ten-sample, per-process Windows GPU Engine counter query during the second
+trial's **scene warmup**, before its walking window, reported mean 3D utilization
+36.8% (maximum 44%) and copy-engine utilization 1.4%. It is additional scheduling
+evidence, not a measurement of GPU load across the walking trial and not proof
+of a single bottleneck. No screenshot was taken or viewed. The next useful
+step is to distinguish the mapping-proof refusals before attempting to relax
+CPU-write boundaries again; treating all of them as physical aliases would
+not be supported by this evidence.
+
 The normal installed renderer remains faster than the shared candidates. Do not interpret loading FPS
 as gameplay FPS or install this experimental runtime into the normal profile.
 
