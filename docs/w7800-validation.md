@@ -226,6 +226,27 @@ A small follow-up capability test mapped nonconsecutive section pages into adjac
 
 The prototype and capability probe were archived outside the repository and withdrawn. The observed mapping must be supported before further tuning this path would be meaningful. Normal gameplay retains the original stable executable and settings; enhanced image quality and PORT_CONSTANTS=0 are unchanged. A new additive dual save snapshot (`user-progress-20261203-045538`) was verified before testing. The normal window was restored at 2026-12-03T13:08:58Z, and all nine save files still matched that snapshot. No test input was sent to normal gameplay. Walking 60 fps and sustained driving 30 fps remain unfinished.
 
+## Refresh nesting, lookup misses and copying ranges
+
+Four independent short walking trials retained enhanced native 1920x1080, Series X, grass 1.25, LOD 1.5, texture updates 12, FSR 3.1.6 frame generation, PORT_CONSTANTS=0, Hyper-V/VBS off and 1080p/120 Hz. Each completed with 64 title samples and no missed accumulated desktop frames. No screenshots or stack sampling were used. The latest stable comparison remains 54.36 displayed / 27.30 native fps, minimum five-second average 48.8 fps.
+
+| Trial | Display average | Native average | Lowest 5-second average | Lowest 1-second bucket |
+| --- | ---: | ---: | ---: | ---: |
+| Run nested refresh callbacks locally | 48.00 | 23.99 | 43.4 | 40 |
+| Cache missing title-buffer lookups | 53.82 | 26.78 | 48.2 | 46 |
+| Keep distant front-refresh ranges separate | 53.48 | 26.85 | 48.4 | 46 |
+| Dispatch large refresh ranges individually first | 53.73 | 26.87 | 47.6 | 46 |
+
+None demonstrated an improvement and all four source candidates were archived outside the repository and withdrawn. No candidate was installed. The nested-callback experiment retained outer parallelism and completion ordering, but ran nested callbacks on their current thread to avoid queuing them back into the occupied pool. Nine pool tests passed, including concurrent nested batches and scope restoration on unwind, with one existing benchmark ignored. The slowdown favors retaining the original nested parallelism.
+
+The lookup candidate cached only the absence of an exact address/length in the title-buffer registry; loose-window lookup and lifetime checks still ran. Registry mutation invalidated cached absence. Two tests covered cross-thread registration, exact keys and expired positive answers. It did not improve the gameplay result.
+
+The range candidate retained every eligible refresh and shader-write/part boundary, joining ranges only across gaps of at most 64 KiB. Its ahead bookkeeping retained the individual covered intervals so unrefreshed gaps could not count as current. Five span tests passed, including coverage of 4,096 mixed operations and separated ranges around part writes. The first launch was stopped when the user paused optimization, before motion sampling; its loading title is not a performance result. After the user resumed the goal, a fresh independent seed completed the reported trial.
+
+The final candidate gave refresh ranges of at least 1 MiB individual claims, ordered by descending size, ahead of the remaining small-range batches. Both front and fallback refresh paths retained nested copy parallelism and all existing waits. Seven pool tests passed, with one existing benchmark ignored. All four candidates passed release compilation, diagnostics checking, asset policy and diff checks.
+
+During the pause the user advanced the normal save to SARC0015/v265 at 2026-12-03T13:40:35Z. Before resumed testing, an additive dual snapshot was verified at user-progress-20261203-054417, and all nine save files were checked again afterward. The stable executable remains e72532085b8b5f120295142d655262f68167e963dd467b4dd1d1a425d2192404. Walking 60 fps and sustained driving 30 fps remain unfinished.
+
 ## Earlier driving work
 
 At the user's request, extended route validation was stopped in favor of direct CPU optimization. The latest build additionally keeps one refresh job on the submitting thread, replaces per-job completion mutexes with an atomic completion counter and a final-worker notification, walks sorted dirty-page history once, updates block bitmaps a word at a time, and avoids releasing/reacquiring the guard lock when no Windows query is needed. These change bookkeeping and scheduling, not rendering settings or synchronization requirements. Twenty targeted tests passed, including overlapping batches, copied bytes, page-history equivalence, bitmap boundaries and aliased view writes; the release build passed. No measured driving FPS gain is claimed for these latest changes.
