@@ -3070,7 +3070,57 @@ pub(crate) fn late() -> bool {
 
 fn shared_batching() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_BATCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_BATCH").is_some_and(|v| v == "1" || v == "2"))
+}
+
+fn shared_dependencies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_BATCH").is_some_and(|v| v == "2"))
+}
+
+#[derive(Default)]
+struct SharedAccess {
+    cpu_write: bool,
+    cpu_read: bool,
+    gpu_write: bool,
+    publish: bool,
+}
+
+fn shared_access(list: &HostList, checked: &mut ByCopy<bool>) -> SharedAccess {
+    if !shared_dependencies() {
+        return SharedAccess { cpu_write: shared_cpu_writes(list), publish: shared_publishes(list), ..Default::default() };
+    }
+    let d = list.deferred();
+    let mut a = SharedAccess {
+        publish: !d.backs.is_empty() || !d.texture_backs.is_empty() || !d.writes.is_empty(),
+        ..Default::default()
+    };
+    for step in &d.copies {
+        match step {
+            Step::Copy(..) | Step::Placed(_) => a.cpu_write = true,
+            Step::Run(_) => { a.cpu_write = true; a.publish = true; }
+            Step::Fill(_, _, len, _) | Step::Plane((_, len), _) => a.cpu_read |= *len != 0,
+            Step::Host(_, (from, to)) => a.cpu_read |= from < to,
+            Step::Texture(_) => a.cpu_read = true,
+            Step::Refresh(shadow, _, len) => a.cpu_read |= !shadow.in_place() && *len != 0,
+            Step::GpuWrite(shadow, _, _) if shadow.in_place() => {
+                a.gpu_write = true;
+                let safe = *checked.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                    let (at, len) = shadow.span();
+                    // Validate the whole shadow once, including implicit
+                    // descriptor reads. One root view of the graphics heap
+                    // is declared thousands of times; rescanning its pages
+                    // for each declaration overwhelmed the previous trial.
+                    shadow.current_shared_generation()
+                        && !crate::descriptor::in_shader_heap(at as usize, len as usize)
+                        && crate::inplace::unaliased(at as usize, len as usize)
+                });
+                a.publish |= !safe;
+            }
+            Step::GpuWrite(..) => { a.publish = true; a.cpu_read = true; }
+        }
+    }
+    a
 }
 
 fn shared_cpu_writes(list: &HostList) -> bool {
@@ -3084,15 +3134,90 @@ fn shared_publishes(list: &HostList) -> bool {
 }
 
 fn shared_batch_safe(runs: &[&HostList]) -> bool {
+    if shared_dependencies() && runs.len() > 1 {
+        let mut checked = ByCopy::default();
+        return shared_group_end(runs.iter().map(|r| shared_access(r, &mut checked)), true) == runs.len();
+    }
     runs.len() <= 1 || (shared_batching()
         && runs[..runs.len() - 1].iter().all(|r| !shared_publishes(r))
         && runs[1..].iter().all(|r| !shared_cpu_writes(r)))
 }
 
+/// CPU writes start a group; writes visible to the CPU end it. The last
+/// group may return before completion, but another cannot prepare until
+/// its predecessor's fence and invalidation have finished.
+fn shared_group_end(access: impl IntoIterator<Item = SharedAccess>, batching: bool) -> usize {
+    let mut end = 0;
+    let mut pending = false;
+    for (i, a) in access.into_iter().enumerate() {
+        if i > 0 && (!batching || a.cpu_write || (pending && a.cpu_read)) {
+            break;
+        }
+        end = i + 1;
+        pending |= a.gpu_write;
+        if a.publish {
+            break;
+        }
+    }
+    end
+}
+
+#[cfg(test)]
+mod shared_schedule_tests {
+    use super::{SharedAccess, shared_group_end};
+
+    #[test]
+    fn deferred_groups_preserve_cpu_reads_overwrites_and_completion() {
+        // Each operation is CPU preparation followed by GPU execution.
+        // Compare serial execution with preparing whole groups, retaining
+        // pending GPU work until just before the next group is prepared.
+        for code in 0..5usize.pow(5) {
+            let mut code = code;
+            let ops: Vec<_> = (0..5).map(|_| { let op = code % 5; code /= 5; op }).collect();
+            let execute = |batching: bool| {
+                let mut cpu = 7u32;
+                let mut gpu_seen = Vec::new();
+                let mut cpu_seen = Vec::new();
+                let mut prepared = Vec::new();
+                let mut first = 0;
+                while first < ops.len() || !prepared.is_empty() {
+                    // The previous fence and write publication must finish
+                    // before *any* new CPU preparation, even after GPU reads.
+                    for (op, captured) in prepared.drain(..) {
+                        match op {
+                            0 => gpu_seen.push(cpu),
+                            2 => cpu = cpu.wrapping_add(3),
+                            3 => gpu_seen.push(captured),
+                            _ => {}
+                        }
+                    }
+                    if first == ops.len() { break; }
+                    let end = first + shared_group_end(ops[first..].iter().map(|&op|
+                        SharedAccess { cpu_write: op == 1 || op == 4, cpu_read: op == 3 || op == 4,
+                            gpu_write: op == 2, publish: op == 4 }), batching);
+                    for &op in &ops[first..end] {
+                        match op {
+                            1 => cpu = cpu.wrapping_mul(2),
+                            3 => cpu_seen.push(cpu),
+                            4 => { cpu_seen.push(cpu); cpu += 1; }
+                            _ => {}
+                        }
+                        prepared.push((op, cpu));
+                    }
+                    first = end;
+                }
+                (cpu, gpu_seen, cpu_seen)
+            };
+            assert_eq!(execute(true), execute(false), "operations {ops:?}");
+        }
+    }
+}
+
 /// `VICTORY_LATE_WAIT`: 0 (off), 1, or 2 ([`late_exact`]).
 fn late_stage() -> u8 {
-    if crate::port::synchronous() {
-        return 0;
+    if crate::port::shared() {
+        // Keep relay/split sending and the more permissive late stages off.
+        return u8::from(crate::port::deferred_wait());
     }
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
@@ -4157,7 +4282,9 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         if line.line.is_empty() && line.in_hand.is_empty() {
             return Some(false);
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
+        // A shared flight can write this address through a different title
+        // mapping. The VA-only write ranges cannot disprove that dependency.
+        let mut unsure = crate::port::deferred_wait() || touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
         let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Write(at, what, n) => Some((at, what, n)),
@@ -6435,7 +6562,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        if crate::port::synchronous() {
+        if crate::port::shared() {
             self.execute_shared(runs);
             return;
         }
@@ -6447,18 +6574,12 @@ impl Host {
     /// they could overwrite shared bytes an earlier list has yet to read.
     fn execute_shared(&self, runs: &[&HostList]) {
         let mut first = 0;
-        for i in 0..runs.len() {
-            if i > first && (!shared_batching() || shared_cpu_writes(runs[i])) {
-                let _ = self.submit(&runs[first..i], &[], false, false);
-                first = i;
-            }
-            if shared_publishes(runs[i]) {
-                let _ = self.submit(&runs[first..=i], &[], false, false);
-                first = i + 1;
-            }
-        }
-        if first < runs.len() {
-            let _ = self.submit(&runs[first..], &[], false, false);
+        while first < runs.len() {
+            let mut checked = ByCopy::default();
+            let end = first + shared_group_end(runs[first..].iter()
+                .map(|run| shared_access(run, &mut checked)), shared_batching());
+            let _ = self.submit(&runs[first..end], &[], false, false);
+            first = end;
         }
     }
 
@@ -6483,7 +6604,11 @@ impl Host {
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
-        if crate::port::synchronous() {
+        if crate::port::deferred_wait() {
+            self.execute_shared_late(lists, order);
+            return;
+        }
+        if crate::port::shared() {
             let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
             self.execute_shared(&runs);
             crate::list::recycle(lists, &order);
@@ -6510,6 +6635,43 @@ impl Host {
             return;
         }
         self.send_late(lists, order, parts);
+    }
+
+    /// The same conservative groups as `execute_shared`, with the fence
+    /// wait moved to the start of the next group's preparation. Detached
+    /// lists, upload buffers, resources and mirrors stay in the flight.
+    fn execute_shared_late(&self, mut lists: Vec<crate::list::Detached>, mut order: Vec<usize>) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        late_threads();
+        loop {
+            let mut checked = ByCopy::default();
+            let cut = shared_group_end(order.iter().map(|&index| {
+                let run = lists[index].host();
+                shared_access(run, &mut checked)
+            }), shared_batching());
+            if cut == order.len() {
+                self.send_late(lists, order, &[]);
+                return;
+            }
+            match split(lists, order, cut) {
+                Ok([(first, first_order), (rest, rest_order)]) => {
+                    self.send_late(first, first_order, &[]);
+                    lists = rest;
+                    order = rest_order;
+                }
+                Err((all, all_order)) => {
+                    // A repeated list crosses the boundary: retain its
+                    // single owner and use the completed path instead.
+                    let runs: Vec<_> = all_order.iter().map(|&i| all[i].host()).collect();
+                    self.execute_shared(&runs);
+                    crate::list::recycle(all, &all_order);
+                    return;
+                }
+            }
+        }
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
@@ -6775,9 +6937,13 @@ impl Host {
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
+                            if crate::port::shared() && self.fence.GetCompletedValue() < *submitted {
+                                fail(format_args!("shared-memory flight fence was not completed"));
+                            }
                             stood(waiting);
                             working(true);
                         }
+                        Err(e) if crate::port::shared() => fail(format_args!("shared-memory flights could not be waited for: {e}")),
                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
                     }
                 }
@@ -6927,8 +7093,8 @@ impl Host {
         late: bool,
         publish: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
-        assert!(!crate::port::synchronous() || (!late && !publish && shared_batch_safe(runs)),
-            "shared memory requires completed submissions with no preparation hazards");
+        assert!(!crate::port::shared() || ((!late || crate::port::deferred_wait()) && !publish && shared_batch_safe(runs)),
+            "shared memory requires ordered submissions with no preparation hazards");
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6936,6 +7102,13 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::port::deferred_wait() {
+            // Before *any* preparation: descriptor synchronization and
+            // early write-watch asking also read title memory. Always wait,
+            // even with no declared GPU writes, because CPU copies could
+            // otherwise overwrite bytes still being read by the GPU.
+            self.settle(&mut submitted, WHY_SYNC);
+        }
         // What goes to the queue from here goes behind what was published
         // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
@@ -7305,7 +7478,9 @@ impl Host {
             // `VICTORY_SPLIT_SUBMIT`: the same cut at every Nth run's first
             // list as in order, so one call does not name a whole
             // submission's memory at once.
-            if let n @ 1.. = split_submit() {
+            // Dependent shared lists keep separate Execute calls, preserving
+            // GPU completion order and implicit buffer-state decay.
+            if let n @ 1.. = if crate::port::shared() && shared_dependencies() { 1 } else { split_submit() } {
                 cuts.extend(firsts.iter().copied().skip(n).step_by(n));
                 cuts.retain(|&c| c > 0 && c < lists.len());
                 cuts.sort_unstable();
@@ -7369,6 +7544,8 @@ impl Host {
         // `VICTORY_SPLIT_SUBMIT`: where the one call for all is cut (only
         // when the lists go as one group, not in a timing run).
         let cuts: Vec<usize> = match split_submit() {
+            _ if crate::port::shared() && shared_dependencies() && groups.len() == 1 =>
+                firsts.iter().copied().skip(1).filter(|&c| c > 0 && c < lists.len()).collect(),
             0 => Vec::new(),
             _ if groups.len() != 1 => Vec::new(),
             n => firsts.iter().copied().skip(n).step_by(n).filter(|&c| c > 0 && c < lists.len()).collect(),
@@ -7400,13 +7577,13 @@ impl Host {
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
                         WaitForSingleObject(self.event, INFINITE);
-                        if crate::port::synchronous() && self.fence.GetCompletedValue() < *submitted {
+                        if crate::port::shared() && self.fence.GetCompletedValue() < *submitted {
                             fail(format_args!("shared-memory submission fence was not completed"));
                         }
                         stood(started);
                         working(true);
                     }
-                    Err(e) if crate::port::synchronous() => fail(format_args!("shared-memory submission could not be waited for: {e}")),
+                    Err(e) if crate::port::shared() => fail(format_args!("shared-memory submission could not be waited for: {e}")),
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
             }
@@ -11073,6 +11250,14 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        // Shared experiments need only these already-collected submission
+        // totals, not the expensive resource census or per-operation clocks.
+        if crate::port::shared() && !crate::metrics::enabled() {
+            let [prepare_ms, wait_ms] = [0, 1].map(|i|
+                SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            let back_ms = COPY_BACK[0].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+            tracing::info!(fps, prepare_ms, wait_ms, back_ms, "Windows xmem: frame costs");
+        }
         // Telemetry only: avoid the resource census and driver queries when
         // timings are disabled. Presentation clocks and the caption stay live.
         if crate::metrics::enabled() {

@@ -1260,7 +1260,7 @@ pub(crate) fn relay() -> bool {
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| !crate::port::synchronous() && std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| !crate::port::shared() && std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
 }
 
 /// The submission being prepared (its number among those started): what
@@ -3835,6 +3835,10 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    pub(crate) fn current_shared_generation(&self) -> bool {
+        self.mirror.as_ref().is_some_and(crate::port::current_generation)
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
         address.checked_sub(self.start).filter(|&at| at < self.len)
@@ -3972,9 +3976,9 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
-            // The synchronous experiment waits for the GPU and publishes
-            // invalidation for these bytes before preparing the next list.
-            if crate::port::synchronous() {
+            // The shared backend waits for the GPU and publishes these
+            // invalidations before preparing the next submission group.
+            if crate::port::shared() {
                 self.written.store(true, Ordering::Relaxed);
                 list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
             }

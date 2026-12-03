@@ -395,6 +395,54 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     shown_elsewhere_in(&v, start, end)
 }
 
+/// Conservative batching proof. Unlike invalidation's MANY_VIEWS shortcut,
+/// every registered page must have exactly one title mapping. Call once per
+/// distinct shadow in a group, never once per shader write declaration.
+pub(crate) fn unaliased(start: usize, len: usize) -> bool {
+    unaliased_in(&views(), start, len)
+}
+
+fn unaliased_in(v: &Views, start: usize, len: usize) -> bool {
+    let Some(end) = start.checked_add(len).filter(|&end| end > start) else { return false; };
+    let Some((&base, _)) = v.views.range(..=start).next_back() else { return false; };
+    let mut covered = start;
+    for (&base, &(bytes, section, offset)) in v.views.range(base..end) {
+        if base > covered || base + bytes <= covered { return false; }
+        let to = end.min(base + bytes);
+        for at in ((covered - base) / K64..(to - base).div_ceil(K64)).map(|page| offset + (page * K64) as u64) {
+            if !v.pages.get(&(section, at)).is_some_and(|shown| shown.len() == 1) { return false; }
+        }
+        covered = to;
+        if covered == end { return true; }
+    }
+    false
+}
+
+#[cfg(test)]
+mod shared_layout_tests {
+    use super::*;
+
+    #[test]
+    fn batching_proof_rejects_holes_missing_pages_and_many_aliases() {
+        let mut v = Views { views: BTreeMap::new(), pages: BTreeMap::new(),
+            pages_twice: 0, sections: Vec::new(), whole: Vec::new() };
+        v.views.insert(K64, (2 * K64, 1, 0));
+        v.pages.insert((1, 0), vec![K64]);
+        v.pages.insert((1, K64 as u64), vec![2 * K64]);
+        assert!(unaliased_in(&v, K64 + 17, K64));
+        assert!(!unaliased_in(&v, 0, 2 * K64));
+        assert!(!unaliased_in(&v, K64, 3 * K64));
+        v.pages.get_mut(&(1, 0)).unwrap().push(5 * K64);
+        assert!(!unaliased_in(&v, K64, 1));
+        v.pages.insert((1, 0), vec![K64; crate::watch::MANY_VIEWS + 1]);
+        assert!(!unaliased_in(&v, K64, 1));
+        assert!(unaliased_in(&v, 2 * K64, 1));
+        v.pages.remove(&(1, K64 as u64));
+        assert!(!unaliased_in(&v, 2 * K64, 1));
+        assert!(!unaliased_in(&v, usize::MAX, 1));
+    }
+}
+
 fn shown_elsewhere_in(v: &Views, start: usize, end: usize) -> Vec<(usize, Vec<usize>)> {
     let mut out = Vec::new();
     if start >= end || v.pages_twice == 0 {

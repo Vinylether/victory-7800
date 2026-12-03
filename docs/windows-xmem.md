@@ -19,7 +19,7 @@ section views. Two experimental modes address this differently:
   Consecutive section offsets then form one mirror view that Windows D3D12
   accepts directly. A W7800 VM launch imported 193,986,560 bytes this way,
   without replacement D3D12/DXGI libraries. Later scattered ranges can still
-  fall back to copies. This mode retains the synchronous shared backend and
+  fall back to copies. This mode retains the ordered shared backend and
   does not enable the legacy asynchronous `VICTORY_PORT_CONSTANTS` path.
 - `VICTORY_WINDOWS_XMEM=1` preserves scattered physical layouts and uses
   vkd3d-proton with Vulkan `VK_EXT_external_memory_host` (host alignment:
@@ -39,9 +39,10 @@ section views. Two experimental modes address this differently:
    Release resource, heap, then CPU mappings.
 5. Complete each command list before preparing the next list's CPU reads.
    Publish GPU write invalidations after the fence, without copying shared
-   bytes back. Late submission and the asynchronous readback relay are off.
+   bytes back. Completion is synchronous by default; the asynchronous readback
+   relay stays off even with the deferred-wait experiment below.
 
-Two further experimental switches are off by default:
+Further experimental switches are off by default:
 
 - `VICTORY_WINDOWS_XMEM_CBV=1` binds aligned table constant-buffer views directly
   to imported memory. Both GPU alignment and coverage of the 256-byte-rounded
@@ -53,6 +54,40 @@ Two further experimental switches are off by default:
   in the next list start a new group, so preparation cannot overwrite bytes an
   earlier list still reads. Every group still waits and publishes invalidations
   before preparing the next one. This does not enable the old asynchronous port.
+- `VICTORY_WINDOWS_XMEM_DEFER=1` sends these same conservative groups as retained
+  flights and returns to title work while the GPU runs. Before **any** preparation
+  of the next submission, it waits for the previous flight and publishes its
+  writes. This includes early descriptor synchronization and write-watch asking;
+  CPU copies cannot overwrite pending GPU reads, and physical aliases need no
+  repeated page-table scan to decide a dependency. A helper completes flights
+  even when no further submission arrives. Shared write declarations, common
+  resources and direct CBVs remain enabled independently of this scheduling
+  choice. Relay, split sending and late stages 2/3 remain off. Repeated lists
+  crossing a group boundary fall back to synchronous execution. A failed fence
+  wait aborts without publishing completion. This permits CPU/title overlap,
+  not simultaneous preparation of multiple shared submissions.
+- `VICTORY_WINDOWS_XMEM_BATCH=2` also groups dependent shared GPU writes until
+  a CPU read, CPU write or completion publication requires a boundary. Every
+  CPU read is a boundary after shared writes, regardless of its virtual address.
+  The entire written shadow must still belong to its current imported region,
+  have no physical aliases (including heavily aliased pages), and not overlap
+  shader-descriptor memory. These proofs are cached once per distinct shadow
+  during each group's classification, then checked again before submission.
+  They never survive a group. Separate `ExecuteCommandLists` calls preserve
+  GPU ordering and buffer-state decay; only CPU fence waits are combined.
+  Ordinary GPU copyback, texture readback and bottom-of-pipe publications end
+  the group. This is an experimental replacement for the costly earlier
+  per-declaration alias scan, not a demonstrated improvement over the stable
+  renderer.
+
+With `VICTORY_GPU_TIMINGS=0`, the shared backend logs once-per-second preparation,
+wait and copyback totals already collected around submissions. It does not
+enable the resource census or per-operation telemetry clocks. The scheduling
+regression checks 3,125 CPU/GPU operation sequences without creating a device:
+
+```text
+cargo test --locked -p victory-gpu host::shared_schedule_tests::deferred_groups_preserve_cpu_reads_overwrites_and_completion -- --exact
+```
 
 The initial scope is buffers below 4 GiB, limited to 512 MiB per region. One
 game launch imported 193,986,560 bytes. Textures and other allocations retain
@@ -220,7 +255,8 @@ the translation path itself needs attention, beyond the shared-memory waits.
 A dependency-aware grouping experiment reduced one observed 21-list batch
 to nine waits. CPU observation/order simulations and alias-boundary checks
 passed, but the 20-second walking result was 564.185 ms (1.77 fps). Its source
-was archived outside the repository and withdrawn; there is no batch mode `2`.
+was archived outside the repository and withdrawn. The replacement batch mode
+`2` described above caches the full-shadow proof within each group.
 
 The native shared-memory mode subsequently completed 20 seconds of walking
 at 113.5 ms (8.81 fps), with the same enhanced settings and frame generation
@@ -229,6 +265,24 @@ System32. The first native launch had been interrupted by an external host
 reboot before gameplay; the completed run used a new seed after restoring the
 VM and console login. There is no demonstrated native-backend performance
 gain, and no visual correctness claim from these screenshot-free tests.
+
+Two follow-up native trials used the same enhanced 1920x1080 Series X settings,
+grass 1.25, LOD 1.5, texture updates 12 and frame generation off. Both completed
+20 seconds of walking from independent test-save copies:
+
+| Scheduling | Mean caption time | Native FPS |
+| --- | ---: | ---: |
+| Deferred completion, batch 1 | 120.435 ms | 8.30 |
+| Deferred completion, cached dependency batch 2 | 115.385 ms | 8.67 |
+
+These are short caption measurements with different cache/launch histories,
+not a controlled speedup. Neither beats the prior 8.81 FPS synchronous native
+trial or the 25.71 FPS installed-renderer baseline. Coarse live frame totals
+still show roughly 33-43 ms preparing, 48-58 ms waiting and 9-12 ms handling
+write publication/copyback, depending on scene/time. Moving completion alone
+and avoiding repeated alias scans do not solve the cost. Both switches remain
+experimental and disabled by default; neither was installed in the normal
+profile. No screenshot was taken or viewed in these two trials.
 
 The normal installed renderer remains faster than both shared candidates. Do not interpret loading FPS
 as gameplay FPS or install this experimental runtime into the normal profile.

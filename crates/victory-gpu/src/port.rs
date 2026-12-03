@@ -75,15 +75,23 @@ const MOST: u64 = 512 << 20;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    synchronous() || *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    shared() || *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Isolated experiment: shared memory with one resource per region and
-/// synchronous list preparation/execution/completion. The old asynchronous
-/// PORT_CONSTANTS path is not enabled by changing its normal setting.
-pub(crate) fn synchronous() -> bool {
+/// Isolated shared backend, with one resource per region. This remains on
+/// when a submission's completion is deferred; memory ownership and write
+/// declarations must not depend on the scheduling policy.
+pub(crate) fn shared() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(crate::windows_xmem::enabled)
+}
+
+/// Return to the title after sending a safe group, then finish it before
+/// preparing another submission. No CPU preparation overlaps an older
+/// shared flight, including implicit descriptor reads and physical aliases.
+pub(crate) fn deferred_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    shared() && *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_DEFER").is_some_and(|v| v == "1"))
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
@@ -91,7 +99,7 @@ struct Region {
     start: u64,
     end: u64,
     /// A single identity for overlapping buffer views of this region.
-    /// Only the synchronous experiment uses this resource.
+    /// Only the isolated shared backend uses this resource.
     buffer: Option<ID3D12Resource>,
     // Drop the placed resource before its heap, then release CPU views.
     heap: ID3D12Heap,
@@ -102,6 +110,11 @@ struct Region {
 unsafe impl Send for Region {}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+
+pub(crate) fn current_generation(mirror: &std::sync::Arc<crate::windows_xmem::Mirror>) -> bool {
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter()
+        .any(|region| region.mirror.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, mirror)))
+}
 
 /// The lowest start and highest end of every region (both 0: none), for a
 /// quick look on the paths that run thousands of times a frame.
@@ -127,7 +140,7 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// retain it in the command list with `refresh` until that list retires.
 pub(crate) fn constant(address: u64, size: u32) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !synchronous() || !*ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_CBV").is_some_and(|v| v == "1"))
+    if !shared() || !*ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_XMEM_CBV").is_some_and(|v| v == "1"))
         || size == 0 || size > 65536 || address % 256 != 0
     {
         return None;
@@ -180,7 +193,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// len)`, opened if none does, and a buffer placed in it. `Err` with the
 /// statistic to count and why.
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
-    place_in_with(device, start, len, synchronous())
+    place_in_with(device, start, len, shared())
 }
 
 fn place_in_with(device: &ID3D12Device, start: u64, len: u64, common: bool) -> Result<Placed, (usize, String)> {
